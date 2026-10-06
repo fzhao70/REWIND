@@ -47,6 +47,8 @@ import jax.numpy as jnp
 import mint
 import numpy as np
 
+from .particles import Cloud
+
 __all__ = ["Backtrack", "Receptor", "Records", "backtrack", "contribution", "load", "save", "track"]
 
 
@@ -67,6 +69,11 @@ class Receptor(NamedTuple):
         The observation is the mean over this many step boundaries ending at ``step`` (an
         hourly mean with a 300 s step: 12). Default 1, an instantaneous value.
     name : str
+    width : int
+        The observation is the mean over ``width x width`` columns centred on ``(i, j)``, in
+        layer ``k``. Odd, default 1. The release is spread equally over the box, which the
+        advection scheme carries back more accurately than a release in one cell. Every column
+        of the box must be a transported one.
     """
 
     i: int
@@ -75,6 +82,7 @@ class Receptor(NamedTuple):
     step: int | None = None
     average_steps: int = 1
     name: str = ""
+    width: int = 1
 
 
 class Records:
@@ -256,6 +264,7 @@ def save(result, path):
             [(r.i, r.j, r.k, r.step, r.average_steps) for r in result.receptors]
         ),
         receptor_names=np.array([r.name for r in result.receptors]),
+        receptor_widths=np.array([r.width for r in result.receptors], dtype=int),
         **arrays,
     )
 
@@ -263,9 +272,12 @@ def save(result, path):
 def load(path):
     """Read a :class:`Backtrack` written by :func:`save`."""
     with np.load(path) as f:
+        widths = f.get("receptor_widths")
+        if widths is None:  # written before the box width existed
+            widths = np.ones(len(f["receptor_names"]), dtype=int)
         receptors = tuple(
-            Receptor(*(int(v) for v in box), str(name))
-            for box, name in zip(f["receptor_boxes"], f["receptor_names"])
+            Receptor(*(int(v) for v in box), str(name), int(width))
+            for box, name, width in zip(f["receptor_boxes"], f["receptor_names"], widths)
         )
         arrays = {name: f.get(name) for name in Backtrack._fields[2:]}
         return Backtrack(receptors=receptors, dt=float(f["dt"]), **arrays)
@@ -280,11 +292,19 @@ def _checked(receptors, grid, topk, nsteps, periodic_x):
         step = nsteps if rec.step is None else int(rec.step)
         avg = int(rec.average_steps)
         i, j = int(rec.i), int(rec.j)
+        width = int(rec.width)
         what = f"receptor {n} ({rec.name})" if rec.name else f"receptor {n}"
-        if not (0 <= i < nx if periodic_x else 1 <= i <= nx - 2):
+        if width < 1 or width % 2 == 0:
+            raise ValueError(f"{what}: width must be odd and at least 1, got {width}")
+        half = width // 2
+        if periodic_x and not 0 <= i < nx:
             raise ValueError(f"{what}: i={i} is not a transported column of nx={nx}")
-        if not 1 <= j <= ny - 2:
-            raise ValueError(f"{what}: j={j} is not a transported column of ny={ny}")
+        for i_box in () if periodic_x else range(i - half, i + half + 1):
+            if not 1 <= i_box <= nx - 2:
+                raise ValueError(f"{what}: i={i_box} is not a transported column of nx={nx}")
+        for j_box in range(j - half, j + half + 1):
+            if not 1 <= j_box <= ny - 2:
+                raise ValueError(f"{what}: j={j_box} is not a transported column of ny={ny}")
         if not topk <= k <= nz - 1:
             raise ValueError(f"{what}: k={k} is not below the {topk} held top layers of nz={nz}")
         if avg < 1:
@@ -294,7 +314,7 @@ def _checked(receptors, grid, topk, nsteps, periodic_x):
                 f"{what}: step={step} with average_steps={avg} is outside the met, "
                 f"which has the step boundaries 0 .. {nsteps}"
             )
-        out.append(Receptor(i, j, k, step, avg, rec.name))
+        out.append(Receptor(i, j, k, step, avg, rec.name, width))
     if not out:
         raise ValueError("no receptors")
     return tuple(out)
@@ -324,6 +344,9 @@ def backtrack(
     keep_field=False,
     periodic_x=False,
     log=None,
+    particles=0,
+    handover_hours=6.0,
+    seed=0,
 ):
     """Transport the receptors back in time through the met and report where they were.
 
@@ -359,7 +382,17 @@ def backtrack(
     periodic_x : bool
         The grid goes around a latitude band, as in :func:`mint.mint`.
     log : callable, optional
-        Called with a line of text per record.
+        Called with a line of text per record, and per hand-over with ``particles``.
+    particles : int
+        **Experimental.** The hybrid start (:mod:`rewind.particles`): each receptor is released as this many
+        particles, which are carried back without numerical spreading and put onto the grid
+        ``handover_hours`` later. Default 0: off, the release goes onto the grid.
+    handover_hours : float
+        With ``particles``: hours after a receptor's observation time at which its particles
+        are put onto the grid. At least the receptor's averaging period. A receptor whose
+        hand-over would lie before the start of the met stays particles to the start.
+    seed : int
+        With ``particles``: seed of the random numbers, so that a run repeats exactly.
 
     Returns
     -------
@@ -385,6 +418,23 @@ def backtrack(
     if weights.ndim != 1 or not 1 <= weights.size <= nz - topk or abs(weights.sum() - 1) > 1e-9:
         raise ValueError("emission_weights must be 1-D, sum to 1 and fit below the top layers")
     nlev = weights.size
+    if int(particles) < 0:
+        raise ValueError(f"particles must not be negative, got {particles}")
+    cloud = None
+    if int(particles) > 0:
+        cloud = Cloud(
+            receptors,
+            grid,
+            particles=particles,
+            handover_hours=handover_hours,
+            seed=seed,
+            dt=dt,
+            topk=topk,
+            nlev=nlev,
+            diffusion=diffusion,
+            periodic_x=periodic_x,
+            log=log,
+        )
 
     releases = {}
     for t, rec in enumerate(receptors):
@@ -507,22 +557,33 @@ def backtrack(
                 f"record {r:4d}  Courant x/y/z {cx:.2f}/{cy:.2f}/{cz:.2f}  "
                 f"sub-steps {nsub} x {nv} vertical"
             )
-        return adv, dif, back, per_flux, nsub, nv
+        return adv, dif, back, per_flux, nsub, nv, max(cx, cy, cz)
 
     for n in range(nsteps, -1, -1):
         # the forward step n-1 -> n, which this pass undoes, lies in record (n-1) // spr
         if n > 0 and (n - 1) // spr != current:
             current = (n - 1) // spr
-            adv, dif, back, per_flux, nsub, nv = load(current)
+            adv, dif, back, per_flux, nsub, nv, courant = load(current)
             if m_ref is None:
                 m_ref = jnp.mean(adv.dp * cell_area(adv.xmsf)[..., None])
 
         for t, rec, weight in releases.get(n, ()):
-            g = g.at[rec.i, rec.j, rec.k, t].add(weight)
+            if cloud is not None:
+                cloud.release(t, rec, weight)
+            elif rec.width == 1:
+                g = g.at[rec.i, rec.j, rec.k, t].add(weight)
+            else:
+                half = rec.width // 2
+                bi = (np.arange(rec.i - half, rec.i + half + 1) % nx)[:, None]
+                bj = np.arange(rec.j - half, rec.j + half + 1)[None, :]
+                g = g.at[bi, bj, rec.k, t].add(weight / rec.width**2)
             released[t] += weight
+        if cloud is not None:
+            g = cloud.hand_over(g, n)
 
         if (nsteps - n) % every == 0:
-            column, surface, profile, total, ci, cj, ch, heights = summary(g, dif.dzq)
+            whole = g if cloud is None else cloud.onto_grid(g)
+            column, surface, profile, total, ci, cj, ch, heights = summary(whole, dif.dzq)
             out = released > 0
             saved["step"].append(n)
             saved["hours_back"].append(
@@ -543,9 +604,11 @@ def backtrack(
             saved["footprint"].append(np.asarray(foot, np.float32))
             foot = jnp.zeros_like(foot)
             if keep_field:
-                fields.append(np.asarray(g, np.float32))
+                fields.append(np.asarray(whole, np.float32))
 
         if n > 0:
+            if cloud is not None:
+                foot = cloud.step(foot, back, adv.dp, dif, per_flux, nsub, dt / nsub, courant)
             g, foot = stepper(nsub, nv)(g, foot, back, dif, adv.dp, per_flux, m_ref, dt / nsub)
 
     return Backtrack(

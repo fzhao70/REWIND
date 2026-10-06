@@ -24,8 +24,10 @@ __all__ = [
     "backtrack",
     "contribution",
     "load",
+    "refine",
     "save",
     "track",
 ]
 
+from . import refine
 from .core import Backtrack, Receptor, Records, backtrack, contribution, load, save, track

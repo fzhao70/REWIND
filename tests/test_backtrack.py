@@ -319,3 +319,82 @@ def test_a_result_survives_a_file(tmp_path, closed):
     slim = res._replace(field=None)
     rewind.save(slim, path)
     assert rewind.load(path).field is None
+
+
+def test_a_wide_receptor_is_released_over_its_box(closed):
+    met, grid, _ = closed
+    nz = grid.nz
+    res = run([rewind.Receptor(15, 12, width=3, name="w")], met, grid)
+    first = res.field[0, ..., 0]
+    box = first[14:17, 11:14, nz - 1]
+    np.testing.assert_allclose(box, 1.0 / 9.0, rtol=1e-6, atol=0)  # the field is float32
+    assert abs(first.sum() - 1.0) < 1e-6 and abs(first.sum() - box.sum()) < 1e-12
+    assert res.column[0, 15, 12, 0] == pytest.approx(1.0 / 9.0)
+    assert res.receptors[0].width == 3
+    np.testing.assert_allclose(res.inside[:, 0], 1.0, rtol=0, atol=1e-6)
+    assert res.field.min() >= 0.0
+
+
+def test_width_errors():
+    met, grid = make_met(nrec=2, closed=True)
+    nx, ny, _ = grid.shape
+    bad = {
+        "width": rewind.Receptor(5, 5, width=2),
+        "width ": rewind.Receptor(5, 5, width=0),
+        "not a transported column": rewind.Receptor(1, 5, width=3),
+        "j=": rewind.Receptor(5, ny - 2, width=3),
+    }
+    for message, rec in bad.items():
+        with pytest.raises(ValueError, match=message):
+            run([rec], met, grid)
+    # the same box one cell further in is fine, and with periodic_x the i box wraps
+    run([rewind.Receptor(2, 5, width=3)], met, grid)
+    wrapped = rewind.backtrack(
+        [rewind.Receptor(0, 5, width=3)],
+        met,
+        grid,
+        dt=DT,
+        steps_per_record=SPR,
+        topk=TOPK,
+        keep_field=True,
+        periodic_x=True,
+    )
+    first = wrapped.field[0, ..., 0]
+    surface = first[..., grid.nz - 1]
+    assert surface[[nx - 1, 0, 1], 4:7].sum() == pytest.approx(1.0)
+
+
+def test_a_wide_receptor_predicts_a_sharp_edged_plume_better():
+    """A release in one cell lags and spreads in the limiter; a 3 x 3 release is carried
+    back much more accurately.
+    """
+    met, grid = make_met(nrec=6, closed=True)
+    nx, ny, nz = grid.shape
+    x, y = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
+    disc = (np.hypot(x - 11, y - 10) < 4.5).astype(float)
+    q0 = np.zeros((nx, ny, nz, 1))
+    q0[1:-1, 1:-1, TOPK:, 0] = disc[1:-1, 1:-1, None]
+    errors = {}
+    for width in (1, 3):
+        res = run([rewind.Receptor(15, 12, width=width)], met, grid)
+        end = forward(q0, met, grid, dt=DT, steps_per_record=SPR, topk=TOPK, substeps=res.substeps)
+        h = width // 2
+        wanted = end[15 - h : 16 + h, 12 - h : 13 + h, nz - 1, 0].mean()
+        predicted = float((res.field[-1, ..., 0].astype(np.float64) * q0[..., 0]).sum())
+        errors[width] = predicted / wanted - 1.0
+    assert abs(errors[3]) < 0.03
+    assert abs(errors[3]) < abs(errors[1])
+
+
+def test_a_result_keeps_the_width_and_old_files_load_with_one(tmp_path):
+    met, grid = make_met(nrec=2, closed=True)
+    res = run([rewind.Receptor(15, 12, width=3, name="w"), rewind.Receptor(5, 5)], met, grid)
+    path = tmp_path / "result.npz"
+    rewind.save(res, path)
+    back = rewind.load(path)
+    assert back.receptors == res.receptors
+    assert [r.width for r in back.receptors] == [3, 1]
+    with np.load(path) as f:  # a file written before the widths: no entry
+        old = {k: f[k] for k in f.files if k != "receptor_widths"}
+    np.savez_compressed(tmp_path / "old.npz", **old)
+    assert [r.width for r in rewind.load(tmp_path / "old.npz").receptors] == [1, 1]
