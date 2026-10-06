@@ -23,6 +23,7 @@ DX = 36000.0  # m
 DT = 300.0  # s, REAM's transport step
 STEPS_PER_RECORD = 6  # half-hour records
 TOPK = 6  # JaxREAM's held top layers on this grid
+GIF_DPI = 170  # of the animation
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
 UMOL = 6.02214e13  # molec cm-2 s-1 in 1 umol m-2 s-1
@@ -317,7 +318,10 @@ def _plot(cities, prefix, res, lat, lon, tlat, tlon, total, end, hours):
             img -= strength[..., None] * (1.0 - np.array(to_rgb(colour)))
         return np.clip(img, 0, 1)
 
-    fig = plt.figure(figsize=(8.6, 6.2), dpi=100)
+    # sized to the map, so that the pixels go to the map: 1530 pixels wide
+    aspect = (lon.max() - lon.min()) / (lat.max() - lat.min())
+    fig = plt.figure(figsize=(9.0, 9.0 / aspect + 0.75), dpi=GIF_DPI)
+    fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.93)
     ax, kw = _axes(fig, fig.add_gridspec(1, 1)[0, 0], lat, lon)
     mesh = ax.pcolormesh(lon, lat, composite(0), shading="nearest", rasterized=True, **kw)
     lines = [ax.plot([], [], color=c, lw=1.4, **kw)[0] for *_rest, c in cities]

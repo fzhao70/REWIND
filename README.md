@@ -182,7 +182,10 @@ terrain.
 
 ![time-height sections and vertical profiles of the influence](examples/output/china_profile.png)
 
-The script also writes `china_backtrack.gif`, the four plumes going back hour by hour.
+The four plumes going back hour by hour, each city in its own colour, with the mean back
+trajectories:
+
+![the four influence plumes going back in time](examples/output/china_backtrack.gif)
 
 ### United States
 
@@ -227,7 +230,9 @@ receptors together took 560 s (about 9 minutes) on a 32-thread CPU.
 
 ![time-height sections and vertical profiles of the influence](examples/output/us_profile.png)
 
-The script also writes `us_backtrack.gif`.
+The seven plumes going back hour by hour:
+
+![the seven influence plumes going back in time](examples/output/us_backtrack.gif)
 
 Two remarks on this run:
 
