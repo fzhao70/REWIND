@@ -58,12 +58,23 @@ def make_met(nx=24, ny=20, nz=8, nrec=4, *, closed=True, kz=10.0, seed=0, speed=
 
 
 def forward(
-    q0, met, grid, *, dt, steps_per_record, topk, substeps, emission=None, periodic_x=False
+    q0,
+    met,
+    grid,
+    *,
+    dt,
+    steps_per_record,
+    topk,
+    substeps,
+    emission=None,
+    periodic_x=False,
+    loss=None,
 ):
     """MINT run forward in REAM's held-record form, the model :func:`rewind.backtrack`
     reverses. ``q0`` is ``(nx, ny, nz, nt)``; the boundaries are held at zero. ``emission``,
     ``(nx, ny)`` in molec cm-2 s-1, enters the surface layer at the end of every step.
-    Returns the field at the end of the met.
+    ``loss``, ``(nrec, nx, ny, nz)``: the fraction of every cell that is removed at the end of
+    each record. Returns the field at the end of the met.
     """
     a, d = met.advection, met.diffusion
     nrec = a.dp.shape[0]
@@ -110,4 +121,6 @@ def forward(
             if emission is not None:
                 air = (dif.den * dif.dzq)[:, :, nz - 1] * 1.0e-4
                 q = q.at[:, :, nz - 1, :].add((jnp.asarray(emission) * dt / air)[..., None])
+        if loss is not None:
+            q = q * (1.0 - jnp.asarray(loss[r], jnp.float64))[..., None]
     return np.asarray(q)

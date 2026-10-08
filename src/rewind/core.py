@@ -347,6 +347,7 @@ def backtrack(
     particles=0,
     handover_hours=6.0,
     seed=0,
+    removal=None,
 ):
     """Transport the receptors back in time through the met and report where they were.
 
@@ -393,6 +394,16 @@ def backtrack(
         hand-over would lie before the start of the met stays particles to the start.
     seed : int
         With ``particles``: seed of the random numbers, so that a run repeats exactly.
+    removal : callable, optional
+        ``removal(g, record) -> g``, for a tracer that is not conserved: called once per met
+        record with the influence ``(nx, ny, nz, receptors)`` when the backward run enters
+        that record, and its result is carried on. It has to be the transpose of what the
+        forward model does to the mixing ratios at the end of that record (deposition, decay,
+        settling); for a loss of a fraction ``f`` of each cell that is ``g * (1 - f)``. An
+        observation at the end of a record is taken after that record's removal, and so is
+        what is saved there. The influence is then the response of the observation to the
+        mixing ratio of the *tracer* and no longer sums to 1: ``inside`` is what is inside the
+        domain and was not removed. Default None: a conserved tracer. Not with ``particles``.
 
     Returns
     -------
@@ -410,6 +421,8 @@ def backtrack(
     mint.check_grid(grid, topk)
     nx, ny, nz = grid.shape
     receptors = _checked(receptors, grid, topk, nsteps, periodic_x)
+    if removal is not None and particles:
+        raise ValueError("removal is not available with particles")
     nr = len(receptors)
     dt = float(dt)
     record_seconds = spr * dt
@@ -532,6 +545,7 @@ def backtrack(
     fields = []
     substeps = np.ones((nrec, 2), int)
     current = None
+    entered = False
     m_ref = None
 
     def load(r):
@@ -566,6 +580,7 @@ def backtrack(
             adv, dif, back, per_flux, nsub, nv, courant = load(current)
             if m_ref is None:
                 m_ref = jnp.mean(adv.dp * cell_area(adv.xmsf)[..., None])
+            entered = True
 
         for t, rec, weight in releases.get(n, ()):
             if cloud is not None:
@@ -607,6 +622,11 @@ def backtrack(
                 fields.append(np.asarray(whole, np.float32))
 
         if n > 0:
+            if entered and removal is not None:
+                # the forward model removes at the end of the record, before what is
+                # observed or saved at that boundary: going back it comes first
+                g = jnp.asarray(removal(g, current), jnp.float64)
+            entered = False
             if cloud is not None:
                 foot = cloud.step(foot, back, adv.dp, dif, per_flux, nsub, dt / nsub, courant)
             g, foot = stepper(nsub, nv)(g, foot, back, dif, adv.dp, per_flux, m_ref, dt / nsub)

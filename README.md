@@ -27,8 +27,9 @@ transport backward in time. An observation in one grid box is released as a trac
 back through the meteorology with the winds reversed. It is HYSPLIT's backward mode on the
 model's own grid, with the model's own advection and vertical mixing.
 
-It depends only on MINT. Transport only: advection and Kz diffusion. No convection, chemistry
-or deposition yet.
+It depends only on MINT. Transport only: advection and Kz diffusion. No convection or
+chemistry yet, and no deposition of its own: a removal can be given to it as a function
+(see the aerosol example).
 
 ![where the surface air of four cities was, 24 to 96 hours earlier](examples/output/china_influence.png)
 
@@ -81,6 +82,20 @@ rewind.save(result, "beijing.npz")
 * **Time** is counted in forward steps from the start of the met. A receptor observed at step
   boundary `n` is released there and the run goes down to 0.
 * `periodic_x=True` works as in MINT, for a grid around a latitude band.
+* **The same site, many observation times.** `rewind.backtrack_series(times, receptors,
+  records_for, grid, hours_back=48, ...)` runs one backward calculation per observation time,
+  each on the met that ends at that time, and stacks the results by hours back.
+  `rewind.track` then gives one trajectory per observation and `rewind.residence` the overall
+  distribution: the share of the observed air above each cell, averaged over all observations
+  and all the time back. With `cache_dir` every finished time is written to a file, so a long
+  series can be stopped and continued.
+* **A tracer that is removed on the way.** `removal=f` takes a function `f(g, record) -> g`
+  that is applied to the influence once per met record: the transpose of what the forward
+  model does to the mixing ratios at the end of that record (deposition, settling, decay; for
+  a loss of a fraction `f` of each cell, `g * (1 - f)`). REWIND has no such process of its
+  own; `examples/07_aerosol.py` gives it DepConv's wet deposition and settling, and
+  `examples/08_gas_deposition.py` its dry and wet deposition of gases. The influence
+  then no longer sums to 1: `inside` is what is in the domain and was not removed.
 * **Hybrid start (experimental, off by default).** `particles=N` releases each receptor as `N`
   particles instead of onto the grid, `handover_hours` (default 6) is how long after the
   observation time they are carried before they are put onto the grid, and `seed` (default 0)
@@ -145,7 +160,7 @@ picture of where air came from, so REWIND runs the transport backward instead.
 
 ## ✅ Checks
 
-`pytest tests -q`: 40 tests, about 2 minutes on a CPU. There is no reference code to compare
+`pytest tests -q`: 49 tests, about 3 minutes on a CPU. There is no reference code to compare
 against, so the tests state properties (`tests/test_backtrack.py`), on synthetic met with a
 pressure that changes in time, a varying map factor and Kz mixing:
 
@@ -307,6 +322,199 @@ with two and four times the sub-steps, 9.42 with the gradual extremum rule. Wher
 changes slowly the two runs agree: Guangzhou, on a plateau (19.0 and 19.0 ppb in the last two
 hours), has a ratio of 1.01.
 
+### Against HYSPLIT on the same meteorology
+
+`examples/06_hysplit.py` runs HYSPLIT 5.2.1 for the two city cases below (hourly-mean surface
+receptors at 2018-03-03 00 UTC, 96 hours back; `--case china` and `--case us`) and compares it
+with REWIND. Both use the same WRF records: `examples/hysplit_tools.py` writes them in
+HYSPLIT's format with HYSPLIT's own `arw2arl`. HYSPLIT's particle model releases 100,000
+particles from the receptor's grid box over the same hour, and every hour the particles are
+counted into REWIND's cells, which gives the share of the observed air above each cell from
+both models.
+
+The conversion was checked before use. HYSPLIT puts the centres of WRF cells, the corners of
+the grid included, within 0.02 cell of where the WRF file has them, and the pressure it reports
+at 16 m to 10 km above the ground is within 0.9 mb of WRF's at six cells, two of them on the
+Tibetan Plateau and one at Denver. Each half-hour record is stamped at the middle of the half
+hour REWIND holds it for.
+
+HYSPLIT was run three ways, because two of its choices about the vertical decide the result:
+
+| HYSPLIT run | vertical wind | vertical mixing |
+|---|---|---|
+| default | WRF's `W` as it is | HYSPLIT's own turbulence |
+| divergence | from the divergence of the horizontal winds | HYSPLIT's own turbulence |
+| divergence, weak mixing | from the divergence | the same, with the time scale for unstable air cut from 200 s to 5 s |
+
+REWIND takes the vertical wind from continuity, after making the winds consistent with the
+change of the surface pressure, and mixes with WRF's own exchange coefficient. The third run is
+a test of the cause, not a setting to use: it weakens the mixing of the daytime boundary layer
+as well.
+
+#### China
+
+![the share of the observed air above each cell 48 hours back, REWIND and three HYSPLIT runs](examples/output/hysplit_plume_48h.png)
+
+Distance between the mean position of REWIND and of HYSPLIT's particles, in km, 24 / 48 / 72 /
+96 hours back:
+
+| city | default | divergence | divergence, weak mixing |
+|---|---|---|---|
+| Beijing | 144 / 1083 / 1274 / 1261 | 46 / 332 / 404 / 581 | 21 / 151 / 213 / 281 |
+| Shanghai | 446 / 1187 / 2083 / 1923 | 445 / 1170 / 1923 / 1682 | 120 / 475 / 953 / 1347 |
+| Guangzhou | 322 / 373 / 329 / 408 | 221 / 344 / 366 / 410 | 132 / 236 / 278 / 446 |
+| Chengdu | 59 / 393 / 462 / 539 | 46 / 48 / 25 / 36 | 34 / 36 / 36 / 17 |
+
+Share of the observed air the two models put in the same block of 3 x 3 cells (108 km), in %,
+at the same four times. Two halves of HYSPLIT's own particles share about 90% or more of what
+is still inside the domain, so sampling is not what limits these numbers:
+
+| city | default | divergence | divergence, weak mixing |
+|---|---|---|---|
+| Beijing | 62 / 36 / 25 / 17 | 68 / 52 / 56 / 43 | 75 / 71 / 66 / 52 |
+| Shanghai | 21 / 21 / 15 / 10 | 19 / 13 / 12 / 9 | 71 / 28 / 18 / 11 |
+| Guangzhou | 24 / 17 / 16 / 14 | 31 / 25 / 22 / 18 | 61 / 46 / 40 / 34 |
+| Chengdu | 59 / 60 / 57 / 49 | 67 / 73 / 73 / 71 | 73 / 71 / 78 / 74 |
+
+Mean height of the observed air above the ground, in m, at the same four times:
+
+| city | REWIND | default | divergence | divergence, weak mixing |
+|---|---|---|---|---|
+| Beijing | 330 / 839 / 1427 / 1036 | 951 / 1650 / 2242 / 1956 | 343 / 1297 / 2224 / 2260 | 255 / 1273 / 1921 / 1620 |
+| Shanghai | 457 / 1705 / 1944 / 859 | 1138 / 1307 / 2173 / 2232 | 925 / 1580 / 2760 / 3194 | 630 / 2808 / 3139 / 3826 |
+| Guangzhou | 443 / 424 / 736 / 948 | 948 / 687 / 1144 / 1223 | 570 / 716 / 1707 / 1617 | 756 / 687 / 1569 / 1731 |
+| Chengdu | 1130 / 808 / 1195 / 1160 | 1654 / 1895 / 1798 / 2497 | 1034 / 964 / 1410 / 1449 | 1065 / 753 / 1243 / 1242 |
+
+![distance between the mean positions, mean height and shared share, hour by hour](examples/output/hysplit_numbers.png)
+
+HYSPLIT as it comes and REWIND do not agree: after 96 hours their mean positions are 400 to
+1900 km apart. The horizontal winds are the same, so the difference is in the vertical, and it
+has two parts.
+
+**The vertical wind.** WRF's `W` is the motion relative to sea level. Where the air flows along
+sloping ground it is not zero at the ground, and HYSPLIT's default moves the air through its
+terrain-following levels with it. North-west of Beijing, over six hours of these files, `W` at
+the ground has a root-mean-square of 2.8 cm/s; with the wind times the terrain slope taken out,
+0.46 cm/s is left. Back from 2018-02-28 12 UTC, a HYSPLIT trajectory without mixing started
+16 m above Beijing was at 1670 m six hours earlier with the default, at 735 m with HYSPLIT's
+terrain correction (vertical motion option 6), and on the ground with the vertical wind from
+the divergence. With the divergence, Chengdu, in a basin under the Tibetan Plateau, goes from
+539 km apart at 96 hours to 36 km, and Beijing from 1261 to 581 km.
+
+**The vertical mixing.** HYSPLIT does not use WRF's exchange coefficient. It makes its own
+turbulence from the friction velocity, the heat flux and the boundary layer height, and in the
+hours before these observations it mixes much faster and higher. At Shanghai one hour back,
+half of REWIND's air is below 36 m and 90% below 76 m; half of HYSPLIT's particles are above
+107 m and a tenth above 303 m. WRF has a boundary layer of 118 m there, with an exchange
+coefficient of about 2 m² s⁻¹ up to 50 m and 0.1 or less from 100 m up. Twelve hours back
+HYSPLIT's mean height is 820 m and REWIND's 158 m, with WRF's boundary layer below 270 m all
+night. The wind there is 2 to 5 m/s at 16 m and 8 to 12 m/s at 500 m, so the higher air comes
+from somewhere else. With HYSPLIT's mixing weakened, the 24 hour distance falls from 445 to
+120 km at Shanghai and from 221 to 132 km at Guangzhou, and the shared share rises from 19% to
+71% and from 31% to 61%.
+
+Where little mixing is involved the two agree on the horizontal transport. For the first 24
+hours REWIND's mean position follows HYSPLIT's single trajectory from the receptor, which has
+no mixing at all: they are 59 km apart at Shanghai, 31 km at Guangzhou and 46 km at Chengdu
+after 24 hours (127 km at Beijing, where REWIND's air has been mixed to a mean height of 330 m
+and the trajectory is at 170 m).
+
+Beyond 24 hours Shanghai stays apart in every run (475 km at 48 hours even with weak mixing).
+The observation is at a front, and the air stream splits: HYSPLIT's no-mixing trajectory goes
+north and up, to 40.0N at 3.7 km after 48 hours, as most of REWIND's air does (mean 37.9N,
+1.7 km), while most of HYSPLIT's particles stay in the southerly flow near the ground (27.3N).
+How much air each model puts in each branch depends on its mixing, and this comparison cannot
+say which share is right.
+
+The time the observed air spends in the surface layer over the 96 hours, which is what the
+footprint on surface emissions is made from, is 10.7 hours at Beijing in REWIND and 5.2, 9.4
+and 10.2 in the three HYSPLIT runs; Shanghai 4.4 against 2.8, 2.8 and 4.4; Guangzhou 5.8
+against 2.0, 2.8 and 5.3; Chengdu 7.9 against 5.4, 11.6 and 13.2.
+
+#### United States
+
+The same for the seven cities of the US example (`--case us`). The observation time is during
+the east-coast storm of 2 March 2018, which the WRF run has: 28 m/s from the north at 500 m
+over New York.
+
+![the share of the observed air above each cell 48 hours back over the US, REWIND and three HYSPLIT runs](examples/output/hysplit_us_plume_48h.png)
+
+Distance between the two mean positions, in km, 24 / 48 / 72 / 96 hours back. A dash: less
+than 5% of the air of one of the two is still inside the domain.
+
+| city | default | divergence | divergence, weak mixing |
+|---|---|---|---|
+| Los Angeles | 244 / 183 / 210 / – | 199 / 108 / 159 / – | 69 / 103 / 40 / 201 |
+| Denver | 156 / 436 / 240 / 49 | 473 / – / – / – | 250 / 365 / – / – |
+| Atlanta | 245 / 656 / 418 / 307 | 554 / 1346 / 924 / 164 | 354 / 941 / 450 / 155 |
+| Miami | 96 / 254 / 196 / 209 | 58 / 158 / 180 / 475 | 37 / 36 / 114 / 522 |
+| Washington DC | 156 / 236 / 491 / 670 | 137 / 243 / 582 / 730 | 44 / 137 / 311 / 465 |
+| New York | 372 / 949 / 1579 / 1427 | 365 / 980 / 1490 / 1404 | 225 / 717 / 1066 / 1021 |
+
+San Francisco is not in the table: in both models its air has left through the western
+boundary within 24 hours (1% inside in REWIND, none in HYSPLIT).
+
+Mean height above the ground 24 hours back, in m, and the share put in the same block of 3 x 3
+cells 24 / 48 hours back, in %:
+
+| city | height: REWIND | default | divergence | divergence, weak mixing | shared: default | divergence | divergence, weak mixing |
+|---|---|---|---|---|---|---|---|
+| Los Angeles | 451 | 577 | 601 | 807 | 53 / 16 | 63 / 25 | 50 / 36 |
+| Denver | 3414 | 1748 | 6914 | 6701 | 65 / 24 | 24 / 3 | 64 / 4 |
+| Atlanta | 1941 | 3209 | 4631 | 3839 | 62 / 59 | 33 / 29 | 56 / 47 |
+| Miami | 559 | 1053 | 687 | 484 | 70 / 58 | 79 / 68 | 78 / 74 |
+| Washington DC | 659 | 1421 | 1272 | 705 | 56 / 57 | 60 / 61 | 76 / 73 |
+| New York | 461 | 1119 | 1091 | 947 | 19 / 11 | 17 / 11 | 33 / 21 |
+
+![the same numbers hour by hour for the US cities](examples/output/hysplit_us_numbers.png)
+
+- **The mixing matters here too.** Weakening HYSPLIT's mixing brings its mean position closer
+  to REWIND's after 24 hours in all six cities (divergence against divergence with weak mixing:
+  199 to 69 km, 473 to 250, 554 to 354, 58 to 37, 137 to 44, 365 to 225). HYSPLIT's air is
+  higher than REWIND's after 24 hours in every city and run but two: the default at Denver, and
+  weak mixing at Miami, where it is 75 m lower.
+- **The vertical wind from the divergence does not help everywhere.** It brings HYSPLIT closer
+  than its default at Miami, Los Angeles and Washington DC, and takes it further away at Denver
+  and Atlanta, where the air is high. A no-mixing trajectory from the ground at Denver is at
+  7.1 km after 24 hours with the divergence and at 0.7 km with `W` as it is; REWIND's mean
+  height is 3.4 km. So neither of HYSPLIT's two vertical winds is the one to use on every
+  path, which is not what the China case alone suggests.
+- **New York is far apart in every run** (225 to 372 km after 24 hours, about 1000 km or more
+  from 72 hours on). The receptor is in the storm. After 24 hours 82% of REWIND's air is still
+  inside the domain and 35 to 54% of HYSPLIT's.
+- **Miami and Washington DC with weak mixing agree** to 37 and 44 km after 24 hours and 36 and
+  137 km after 48, with 73 to 78% of the air in the same 108 km blocks.
+
+The time in the surface layer over the 96 hours is 2.9 hours for Los Angeles in REWIND and 1.6,
+1.7 and 4.1 in the three HYSPLIT runs; Denver 0.3 against 0.5, 0.2 and 0.9; Atlanta 1.0 against
+0.6, 0.4 and 0.8; Miami 2.6 against 1.6, 2.3 and 4.8; Washington DC 2.5 against 0.6, 1.0 and
+2.0; New York 2.4 against 0.8, 1.1 and 2.1.
+
+#### What this does and does not show
+
+It shows that on the same winds the two models differ through the vertical: the vertical wind
+HYSPLIT is given, and its turbulence. Where neither matters much (Chengdu with the vertical
+wind from the divergence; Beijing, Miami and Washington DC on the first day with weak mixing)
+the two agree to 17 to 48 km, so REWIND's horizontal transport is consistent with HYSPLIT's. It does not show which vertical wind or which mixing is
+closer to the atmosphere: neither model is compared with observations here. REWIND's are those
+of the forward model it belongs to (JaxREAM uses the same winds and the same exchange
+coefficient), which is what a footprint for that model needs.
+
+Three notes on running HYSPLIT on these files.
+
+- `arw2arl.exe` of the Windows distribution (June 2020) writes a Lambert grid with the grid
+  distance true at the wrong latitude, so HYSPLIT puts every point about 0.6% too far from the
+  grid centre: 0.2 cell at Beijing, 0.3 cell at Los Angeles and New York. The source that comes
+  with it has the correction, the program does not. `hysplit_tools.set_reference_latitude`
+  puts the first true latitude into the file; all numbers above are with it.
+- With HYSPLIT's own choice of time step (15 minutes on this grid) the turbulent vertical
+  velocity of some particles became undefined around sunset and those particles were lost, so
+  the runs use a fixed 5 minute step, with which none are; a 1 minute step gave nearly the same
+  mean heights (within 12 m over six hours).
+- `arw2arl.exe` needs global attributes and an `XTIME` variable that the post-processed files
+  lack, so each day is first copied into a small file that has them. The conversion takes 10
+  minutes per day of met, and each HYSPLIT run up to 18 minutes.
+
 ## 🌍 Examples on real meteorology
 
 Both examples use the post-processed WRF files JaxREAM runs on (half-hourly records), release
@@ -415,18 +623,166 @@ Two remarks on this run:
 - The trajectory line is drawn only while at least 5% of the observed air is still inside the
   domain.
 
+### One site, every day for a week
+
+`examples/05_site_series.py`: Beijing observed at 04 UTC (noon there) on each of the seven days
+from 2018-03-01 to 2018-03-07, as an hourly mean, each followed 48 hours back with
+`rewind.backtrack_series`. A day takes about 3 minutes on a CPU. `--start`, `--end`, `--hour`,
+`--hours-back`, `--lat`, `--lon` and `--width` choose another period or site.
+
+| observed (UTC) | 24 hours back | 48 hours back | mean height at 48 hours | from outside the domain |
+|---|---|---|---|---|
+| 2018-03-01 04:00 | 45.6N 110.2E | 51.2N 106.4E | 1099 m | 0.4% |
+| 2018-03-02 04:00 | 37.6N 117.9E | 47.2N 109.2E | 1449 m | 0.2% |
+| 2018-03-03 04:00 | 37.8N 115.6E | 34.5N 116.6E | 773 m | 0.0% |
+| 2018-03-04 04:00 | 43.8N 116.9E | 45.0N 110.7E | 690 m | 0.0% |
+| 2018-03-05 04:00 | 40.5N 119.8E | 48.6N 113.1E | 1307 m | 0.0% |
+| 2018-03-06 04:00 | 40.1N 120.7E | 46.6N 115.5E | 1055 m | 0.0% |
+| 2018-03-07 04:00 | 39.5N 120.7E | 43.2N 120.3E | 776 m | 0.0% |
+
+Seen from Beijing, the air was to the east 24 hours earlier on three of the seven days, and to
+the north, the northwest, the south and the southeast on one day each.
+
+The mean back trajectory of each day (circle: 24 hours back, square: 48 hours back):
+
+![one mean back trajectory per day](examples/output/beijing_tracks.png)
+
+The overall distribution: the probability that the observed air was above each cell, over all
+seven observations, for the whole 48 hours and for the moments 24 and 48 hours before:
+
+![where the observed air was, over all days](examples/output/beijing_probability.png)
+
+### A gas, smoke and dust at one city
+
+`examples/07_aerosol.py` tracks the surface air of one city back four times in one run: as a
+gas, and as three aerosols that are removed on the way by [DepConv](https://github.com/fzhao70/DepConv),
+which the `removal` argument of `backtrack` takes as a function. The removal runs on the
+same half-hourly WRF records as the transport (cloud and rain water, temperature,
+precipitation), and what the backward run applies is the transpose of DepConv's operators,
+which JAX makes from them.
+
+| tracer | wet removal | settling |
+|---|---|---|
+| gas | none | none |
+| smoke (fine, hydrophilic) | by rain and by ice, not by snow | none |
+| fine dust, 0.73 um radius | by ice and snow only | 0.018 cm/s |
+| coarse dust, 4.5 um radius | by ice and snow only | 0.67 cm/s |
+
+Beijing, hourly mean ending 2018-03-03 00 UTC. Where the share of each tracer that could
+have reached the observation went, in %:
+
+| tracer | hours back | still there | rained out | settled | through the boundary | mean height |
+|---|---|---|---|---|---|---|
+| gas | 48 | 100.0 | 0 | 0 | 0.0 | 839 m |
+| | 96 | 80.3 | 0 | 0 | 19.7 | 1036 m |
+| smoke | 48 | 94.8 | 5.2 | 0 | 0.0 | 803 m |
+| | 96 | 70.6 | 10.9 | 0 | 18.4 | 1043 m |
+| fine dust | 48 | 99.6 | 0.0 | 0.4 | 0.0 | 847 m |
+| | 96 | 72.5 | 8.6 | 0.7 | 18.2 | 1041 m |
+| coarse dust | 48 | 85.3 | 0.0 | 14.7 | 0.0 | 1360 m |
+| | 96 | 55.8 | 3.0 | 23.5 | 17.7 | 2386 m |
+
+![where each tracer's share went, hour by hour](examples/output/aerosol_budget.png)
+
+The gas is the run of the China example, to the digit. The footprint on surface emissions
+over the 96 hours, summed over all cells, is 99% of the gas's for smoke, 96% for fine dust
+and 27% for coarse dust; from more than 500 km away, 93%, 95% and 34%. Coarse dust is lost
+mainly near its source: a particle that falls 12 m in half an hour leaves a surface layer of
+32 m quickly, which the backward run shows as an influence that moves up, away from the
+ground (mean height 2.4 km after 96 hours against 1.0 km for the gas).
+
+![footprint on surface emissions of a gas, smoke, fine and coarse dust](examples/output/aerosol_footprint.png)
+
+What the example does not have: dry deposition of particles at the surface (DepConv has
+none), convection, and growth of the particles with humidity. The wet removal is REAM's
+rainout with GEOS-Chem's efficiencies for the aerosol classes, the path JaxREAM runs; with
+it fine and coarse aerosol are rained out alike. DepConv's other path, with washout below
+cloud, removes nothing on these WRF records (`--washout`): it expects the cloud to start at
+REAM's precipitation top, and in 34,865 raining columns of six records none has cloud water
+there. The removal is applied once per half-hour record, not per transport step.
+
+### Gases that deposit, at one city
+
+`examples/08_gas_deposition.py` does the same for gases, with DepConv's dry and wet
+deposition and the inputs JaxREAM gives them: the WRF record as `jaxream.io.met` reads it,
+Olson land types and leaf area from the shared input folder, REAM's Wesely parameters. Four
+tracers of the same receptor, without chemistry, that differ only in their deposition:
+
+| tracer | dry deposition velocity at Beijing, mean (range) | wet deposition |
+|---|---|---|
+| inert | none | none |
+| like O3 | 0.15 cm/s (0.01 to 0.22) | none, not soluble |
+| like H2O2 | 0.16 cm/s (0.01 to 0.23) | Henry's law |
+| like HNO3 | 0.49 cm/s (0.01 to 0.75) | all of it in cloud water |
+
+Beijing, hourly mean ending 2018-03-03 00 UTC. Where the share of each tracer that could
+have reached the observation went, in %:
+
+| tracer | hours back | still there | dry deposition | wet deposition | through the boundary |
+|---|---|---|---|---|---|
+| inert | 24 | 100.0 | 0 | 0 | 0.0 |
+| | 96 | 80.3 | 0 | 0 | 19.7 |
+| like O3 | 24 | 55.2 | 44.8 | 0 | 0.0 |
+| | 96 | 32.6 | 59.3 | 0 | 8.1 |
+| like H2O2 | 24 | 54.8 | 45.2 | 0.0 | 0.0 |
+| | 96 | 30.7 | 59.9 | 1.7 | 7.8 |
+| like HNO3 | 24 | 29.3 | 70.7 | 0.0 | 0.0 |
+| | 96 | 9.4 | 85.5 | 2.2 | 2.9 |
+
+![where the share of each depositing gas went, hour by hour](examples/output/gas_deposition_budget.png)
+
+Most of the loss is in the first day: the observation is the surface layer at the end of a
+night, and that air had been next to the ground for hours (mean height 16 to 31 m over the
+last six). Little rain fell on this air (about 1 mm), so the wet deposition is small here. The
+footprint on surface emissions over the 96 hours is 65% of the inert gas's for the O3-like
+tracer, 64% for the H2O2-like and 43% for the HNO3-like; from more than 500 km away it is
+42%, 40% and 14%.
+
+![footprint on surface emissions of an inert gas and of three that deposit](examples/output/gas_deposition_footprint.png)
+
+How the dry deposition goes in. DepConv returns a loss rate for every layer from a solve of
+vertical mixing with the deposition velocity at the ground over the half hour (REAM's
+`DEPRATE`), which JaxREAM gives to its chemistry as a first-order loss; here the tracer is
+multiplied by `exp(-rate * dt)` once per record. That rate depends on the shape of the profile
+it is computed for, and a backward run needs one that does not depend on the tracer, so it is
+computed for a profile that is uniform in height. In a forward run a depositing gas is
+depleted near the ground, where the rate would then be lower: this is an approximation, and
+it has not been compared with a forward JaxREAM run. The WRF files have no snow cover field,
+so no cell is taken as snow covered.
+
 ```bash
 python examples/01_china_wrf.py --wrf-dir /path/to/wrfout_files   # ~8 min on a CPU, 96 hours back
 python examples/03_us_wrf.py --wrf-dir /path/to/wrfout_files      # ~9 min on a CPU, 96 hours back
 python examples/02_why_not_backprop.py                            # ~1 min
 python examples/04_reciprocity.py --wrf-dir /path/to/wrfout_files # ~35 min on a CPU
+python examples/05_site_series.py --wrf-dir /path/to/wrfout_files # ~20 min on a CPU, 7 days
+python examples/07_aerosol.py --wrf-dir /path/to/wrfout_files     # ~10 min on a CPU, needs DepConv
+python examples/08_gas_deposition.py --wrf-dir /path/to/wrfout_files --input-root /path/to/input_template
+                                                                  # ~17 min on a CPU, needs DepConv, JaxREAM, EMIS_GEOS
 ```
+
+### Speed on a GPU
+
+REWIND runs on a GPU as it is: JAX uses the GPU when it finds one, and `JAX_PLATFORMS=cpu`
+keeps a run on the CPU. All timings above are from a CPU. One job has been timed on a GPU
+(NVIDIA GeForce RTX 4070 Ti, 12 GB), on the US 36 km grid (155 x 119 x 35):
+
+| job | tracers | hours back | time per run |
+|---|---|---|---|
+| eight cities, each as a gas and three carbon aerosols with DepConv's wet removal, 24-hour mean receptors of 3 x 3 cells | 32 | 144 | 359 to 586 s over ten runs, mean 489 s |
+
+That is 0.2 to 0.3 s per 300 s step for the 32 tracers together, and about 3.6 GB of GPU
+memory. Each launch also spends about 7 minutes before the first run on compiling the
+removal step. The same job was not run on a CPU, so there is no measured speed-up; from the
+CPU timings above (about 50 s per tracer for 96 hours) it would take roughly 45 minutes per
+run. The GPU and CPU results were not compared with each other.
 
 ## 🚧 Limits
 
-- **Transport only.** No convection, wet or dry deposition, or chemistry. The result is where
-  the *air* came from, which is the answer for a long-lived tracer such as CO over a few days
-  and not for a short-lived species.
+- **Transport only.** No convection or chemistry, and no wet or dry deposition of its own.
+  The result is where the *air* came from, which is the answer for a long-lived tracer such
+  as CO over a few days and not for a short-lived species. A tracer that is removed on the way
+  needs the removal given as a function (`removal`), as the aerosol example does with DepConv.
 - **On the model grid.** The plume is at least a few cells wide from the scheme's own
   numerical spreading, so it is broader than a single HYSPLIT trajectory, and structure below
   the grid distance is not there.
@@ -458,13 +814,19 @@ REWIND/
   src/rewind/core.py            backtrack, Receptor, Backtrack, track, contribution, save, load
   src/rewind/particles.py       the hybrid start: particles first, the grid after (experimental)
   src/rewind/refine.py          backward run on a refined grid (experimental)
+  src/rewind/series.py          backtrack_series, residence: one site, many observation times
   src/rewind/wrf.py             WRFRecords: WRF files as met records
-  tests/                        40 tests
+  tests/                        49 tests
   examples/
     01_china_wrf.py             four Chinese cities
     02_why_not_backprop.py      the derivative of MINT against the backward run
     03_us_wrf.py                seven US cities
     04_reciprocity.py           forward tagged tracers against backward footprints
+    05_site_series.py           one site observed every day: tracks and overall distribution
+    06_hysplit.py               REWIND against HYSPLIT on the same WRF met
+    hysplit_tools.py            WRF records to HYSPLIT's format, running and reading HYSPLIT
+    07_aerosol.py               a gas, smoke and dust at one city, with DepConv's removal
+    08_gas_deposition.py        gases with dry and wet deposition at one city
     city_backtrack.py           shared code of the two city examples (not run directly)
     output/                     the figures shown above
 ```

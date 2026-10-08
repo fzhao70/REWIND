@@ -20,14 +20,20 @@ __all__ = [
     "Backtrack",
     "Receptor",
     "Records",
+    "Series",
     "__version__",
     "backtrack",
+    "backtrack_series",
     "contribution",
     "load",
+    "load_series",
     "refine",
+    "residence",
     "save",
+    "save_series",
     "track",
 ]
 
 from . import refine
 from .core import Backtrack, Receptor, Records, backtrack, contribution, load, save, track
+from .series import Series, backtrack_series, load_series, residence, save_series

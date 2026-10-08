@@ -398,3 +398,71 @@ def test_a_result_keeps_the_width_and_old_files_load_with_one(tmp_path):
         old = {k: f[k] for k in f.files if k != "receptor_widths"}
     np.savez_compressed(tmp_path / "old.npz", **old)
     assert [r.width for r in rewind.load(tmp_path / "old.npz").receptors] == [1, 1]
+
+
+def _loss(grid, nrec):
+    """A fraction lost per record, up to 0.3, that varies smoothly from cell to cell and
+    changes from record to record. (A loss that jumps from one cell to the next makes the
+    field as rough as the edge of a blob, which the limiter does not carry linearly.)
+    """
+    nx, ny, nz = grid.shape
+    x, y, z = np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz), indexing="ij")
+    r = np.arange(nrec)[:, None, None, None]
+    wave = np.sin(2 * np.pi * x / nx + 0.8 * r) * np.cos(2 * np.pi * y / ny - 0.5 * r)
+    return 0.15 * (1.0 + wave) * (0.5 + 0.5 * z / (nz - 1))
+
+
+def test_removal_is_called_once_per_record_going_back():
+    met, grid = make_met(nrec=4, closed=True)
+    seen = []
+
+    def removal(g, record):
+        seen.append((record, g.shape))
+        return 0.5 * g
+
+    res = run([rewind.Receptor(15, 12), rewind.Receptor(8, 9)], met, grid, removal=removal)
+    assert [r for r, _ in seen] == [3, 2, 1, 0]
+    assert all(shape == (*grid.shape, 2) for _, shape in seen)
+    # nothing leaves this domain: what is left is what the removal left, record by record.
+    # What is saved at the end of a record is the state after that record's removal.
+    np.testing.assert_allclose(res.inside[:, 0], [1.0, 0.5, 0.25, 0.125, 0.0625], atol=1e-6)
+    assert res.field.min() >= 0.0
+
+
+def test_no_removal_is_the_conserved_run(closed):
+    met, grid, res = closed
+    same = run([rewind.Receptor(15, 12, name="a")], met, grid, removal=lambda g, record: g)
+    np.testing.assert_array_equal(same.field, res.field)
+    np.testing.assert_array_equal(same.footprint, res.footprint)
+
+
+@pytest.mark.parametrize("closed_domain", [True, False])
+def test_removal_predicts_a_forward_run_with_a_loss(closed_domain):
+    """Forward: a fraction of every cell is removed at the end of each record. Backward: the
+    influence is multiplied by what is kept. The forward value at the receptor is then the
+    influence at the start times the initial field, as without a loss, and the loss matters:
+    it takes away a good part of the value.
+    """
+    met, grid = make_met(nrec=6, closed=closed_domain)
+    nx, ny, nz = grid.shape
+    loss = _loss(grid, 6)
+    receptor = [rewind.Receptor(15, 12, name="a")]
+    res = run(receptor, met, grid, removal=lambda g, record: g * (1.0 - loss[record])[..., None])
+    free = run(receptor, met, grid)
+    np.testing.assert_array_equal(res.substeps, free.substeps)
+
+    field, tol = fields(grid)["smooth"]
+    q0 = np.zeros((nx, ny, nz, 1))
+    q0[1:-1, 1:-1, TOPK:, 0] = field[1:-1, 1:-1, TOPK:]
+    kw = dict(dt=DT, steps_per_record=SPR, topk=TOPK, substeps=res.substeps)
+    end = forward(q0, met, grid, loss=loss, **kw)[15, 12, nz - 1, 0]
+    end_free = forward(q0, met, grid, **kw)[15, 12, nz - 1, 0]
+    predicted = float((res.field[-1, ..., 0].astype(np.float64) * q0[..., 0]).sum())
+    assert predicted == pytest.approx(end, rel=tol)
+    assert end < 0.75 * end_free
+
+
+def test_removal_is_not_available_with_particles():
+    met, grid = make_met(nrec=2, closed=True)
+    with pytest.raises(ValueError, match="removal"):
+        run([rewind.Receptor(15, 12)], met, grid, removal=lambda g, record: g, particles=10)
