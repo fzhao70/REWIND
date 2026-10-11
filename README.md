@@ -5,10 +5,10 @@
 **Where did the air in a grid box come from?** MINT's transport run backward in time.
 
 <p>
-  <a href="LICENSE"><img alt="license: MPL 2.0" src="https://img.shields.io/badge/license-MPL%202.0-1F3A5F?style=flat-square"></a>
-  <img alt="python: 3.11+" src="https://img.shields.io/badge/python-3.11%2B-1F3A5F?style=flat-square&logo=python&logoColor=white">
-  <img alt="built with: JAX" src="https://img.shields.io/badge/built%20with-JAX-1F3A5F?style=flat-square">
-  <img alt="runs on: GPU | CPU" src="https://img.shields.io/badge/runs%20on-GPU%20%7C%20CPU-1F3A5F?style=flat-square">
+  <a href="LICENSE"><img alt="license: MPL 2.0" src="https://img.shields.io/badge/license-MPL%202.0-blue"></a>
+  <img alt="python: 3.11+" src="https://img.shields.io/badge/python-3.11%2B-blue?logo=python&logoColor=white">
+  <img alt="built with: JAX" src="https://img.shields.io/badge/built%20with-JAX-orange">
+  <img alt="runs on: GPU | CPU" src="https://img.shields.io/badge/runs%20on-GPU%20%7C%20CPU-brightgreen">
 </p>
 
 <p>
