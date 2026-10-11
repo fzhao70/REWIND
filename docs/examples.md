@@ -7,53 +7,6 @@ the surface air of several cities at 2018-03-03 00 UTC as hourly means, and go 9
 The shared code is in `examples/city_backtrack.py`. Each script writes its figures to
 `examples/output/`.
 
-## China
-
-`examples/01_china_wrf.py`: four cities on the China 36 km grid (169 × 113 × 35). 1152 steps
-for the four receptors together took 444 s (about 7.5 minutes) on a 32-thread CPU.
-
-| city | hours back | mean position | mean height | below 1 km | 1-3 km | above 3 km | from outside the domain |
-|---|---|---|---|---|---|---|---|
-| Beijing | 24 | 38.0N 114.8E | 330 m | 97% | 3% | 0% | 0.0% |
-| | 48 | 36.0N 115.6E | 839 m | 67% | 33% | 0% | 0.0% |
-| | 72 | 44.1N 108.3E | 1427 m | 41% | 46% | 12% | 1.0% |
-| | 96 | 46.2N 104.5E | 1036 m | 47% | 29% | 4% | 19.7% |
-| Shanghai | 24 | 29.8N 125.7E | 457 m | 100% | 0% | 0% | 0.0% |
-| | 48 | 37.9N 121.4E | 1705 m | 25% | 71% | 5% | 0.0% |
-| | 72 | 48.0N 110.2E | 1944 m | 26% | 29% | 26% | 18.7% |
-| | 96 | 46.9N 111.8E | 859 m | 37% | 15% | 2% | 46.2% |
-| Guangzhou | 24 | 22.1N 116.4E | 443 m | 100% | 0% | 0% | 0.0% |
-| | 48 | 23.3N 121.8E | 424 m | 97% | 2% | 0% | 0.9% |
-| | 72 | 23.7N 120.7E | 736 m | 73% | 22% | 1% | 3.9% |
-| | 96 | 23.8N 123.8E | 948 m | 53% | 33% | 2% | 11.5% |
-| Chengdu | 24 | 30.8N 104.6E | 1130 m | 39% | 61% | 0% | 0.0% |
-| | 48 | 31.0N 106.1E | 808 m | 72% | 28% | 0% | 0.0% |
-| | 72 | 30.1N 105.5E | 1195 m | 49% | 47% | 4% | 0.1% |
-| | 96 | 31.4N 103.6E | 1160 m | 51% | 42% | 4% | 2.8% |
-
-The mean position, the mean height and the three height shares describe the part still inside
-the domain. Once much of the air has come from outside (Shanghai at 96 hours: 46%), they say
-less about the whole.
-
-The three height columns are shares of the observed air, by height above the ground; with the
-last column they add up to 100%.
-
-The mean position is the centre of a plume that can be wide or split, so read it together with
-the maps.
-
-![footprint of each observation on surface emissions](../examples/output/china_footprint.png)
-
-How high the observed air was: over time (top) and as profiles at four times back (bottom).
-Heights are above the ground and follow the influence, since the model layers follow the
-terrain.
-
-![time-height sections and vertical profiles of the influence](../examples/output/china_profile.png)
-
-The four plumes going back hour by hour, each city in its own colour, with the mean back
-trajectories:
-
-![the four influence plumes going back in time](../examples/output/china_backtrack.gif)
-
 ## United States
 
 `examples/03_us_wrf.py`: seven cities (Los Angeles, San Francisco, Denver, Atlanta, Miami,
@@ -91,15 +44,29 @@ receptors together took 560 s (about 9 minutes) on a 32-thread CPU.
 | | 72 | 47.8N 67.1W | 789 m | 32% | 16% | 0% | 51.5% |
 | | 96 | 48.8N 78.2W | 1084 m | 22% | 19% | 1% | 58.7% |
 
+The mean position, the mean height and the three height shares describe the part still inside
+the domain. Once much of the air has come from outside (Los Angeles at 96 hours: 79%), they say
+less about the whole.
+
+The three height columns are shares of the observed air, by height above the ground; with the
+last column they add up to 100%.
+
+The mean position is the centre of a plume that can be wide or split, so read it together with
+the maps.
+
 ![where the surface air of seven US cities was, 24 to 96 hours earlier](../examples/output/us_influence.png)
 
 ![footprint of each observation on surface emissions](../examples/output/us_footprint.png)
+
+How high the observed air was: over time (top) and as profiles at four times back (bottom).
+Heights are above the ground and follow the influence, since the model layers follow the
+terrain.
 
 ![time-height sections and vertical profiles of the influence](../examples/output/us_profile.png)
 
 The seven plumes going back hour by hour:
 
-![the seven influence plumes going back in time](../examples/output/us_backtrack.gif)
+<p align="center"><img src="../examples/output/us_backtrack.gif" alt="the seven influence plumes going back in time"></p>
 
 Two remarks on this run:
 
@@ -107,6 +74,41 @@ Two remarks on this run:
   air had come in through that boundary within 24 hours, so it needs a larger domain.
 - The trajectory line is drawn only while at least 5% of the observed air is still inside the
   domain.
+
+## China
+
+`examples/01_china_wrf.py`: four cities on the China 36 km grid (169 × 113 × 35). 1152 steps
+for the four receptors together took 444 s (about 7.5 minutes) on a 32-thread CPU.
+
+| city | hours back | mean position | mean height | below 1 km | 1-3 km | above 3 km | from outside the domain |
+|---|---|---|---|---|---|---|---|
+| Beijing | 24 | 38.0N 114.8E | 330 m | 97% | 3% | 0% | 0.0% |
+| | 48 | 36.0N 115.6E | 839 m | 67% | 33% | 0% | 0.0% |
+| | 72 | 44.1N 108.3E | 1427 m | 41% | 46% | 12% | 1.0% |
+| | 96 | 46.2N 104.5E | 1036 m | 47% | 29% | 4% | 19.7% |
+| Shanghai | 24 | 29.8N 125.7E | 457 m | 100% | 0% | 0% | 0.0% |
+| | 48 | 37.9N 121.4E | 1705 m | 25% | 71% | 5% | 0.0% |
+| | 72 | 48.0N 110.2E | 1944 m | 26% | 29% | 26% | 18.7% |
+| | 96 | 46.9N 111.8E | 859 m | 37% | 15% | 2% | 46.2% |
+| Guangzhou | 24 | 22.1N 116.4E | 443 m | 100% | 0% | 0% | 0.0% |
+| | 48 | 23.3N 121.8E | 424 m | 97% | 2% | 0% | 0.9% |
+| | 72 | 23.7N 120.7E | 736 m | 73% | 22% | 1% | 3.9% |
+| | 96 | 23.8N 123.8E | 948 m | 53% | 33% | 2% | 11.5% |
+| Chengdu | 24 | 30.8N 104.6E | 1130 m | 39% | 61% | 0% | 0.0% |
+| | 48 | 31.0N 106.1E | 808 m | 72% | 28% | 0% | 0.0% |
+| | 72 | 30.1N 105.5E | 1195 m | 49% | 47% | 4% | 0.1% |
+| | 96 | 31.4N 103.6E | 1160 m | 51% | 42% | 4% | 2.8% |
+
+![where the surface air of four cities was, 24 to 96 hours earlier](../examples/output/china_influence.png)
+
+![footprint of each observation on surface emissions](../examples/output/china_footprint.png)
+
+![time-height sections and vertical profiles of the influence](../examples/output/china_profile.png)
+
+The four plumes going back hour by hour, each city in its own colour, with the mean back
+trajectories:
+
+<p align="center"><img src="../examples/output/china_backtrack.gif" alt="the four influence plumes going back in time"></p>
 
 ## One site, every day for a week
 

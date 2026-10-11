@@ -16,8 +16,7 @@
   <a href="#how-it-works"><b>How it works</b></a> ·
   <a href="#checks"><b>Checks</b></a> ·
   <a href="#examples"><b>Examples</b></a> ·
-  <a href="#documentation"><b>Documentation</b></a> ·
-  <a href="#limits"><b>Limits</b></a>
+  <a href="#documentation"><b>Documentation</b></a>
 </p>
 
 </div>
@@ -27,16 +26,14 @@ transport backward in time. An observation in one grid box is released as a trac
 back through the meteorology with the winds reversed. It is HYSPLIT's backward mode on the
 model's own grid, with the model's own advection and vertical mixing.
 
-It depends only on MINT. Transport only: advection and Kz diffusion. No convection or
-chemistry yet, and no deposition of its own: a removal can be given to it as a function
-(see the aerosol example).
+It depends only on MINT, whose advection and Kz diffusion it runs. A tracer that is removed on
+the way takes the removal as a function: the examples follow smoke and dust with
+[DepConv](https://github.com/fzhao70/DepConv)'s wet deposition and settling, and gases with its
+dry and wet deposition. No convection or chemistry yet.
 
-![where the surface air of four cities was, 24 to 96 hours earlier](examples/output/china_influence.png)
+The surface air of seven US cities at 2018-03-03 00 UTC, followed 96 hours back, hour by hour:
 
-The four plumes going back hour by hour, each city in its own colour, with the mean back
-trajectories:
-
-![the four influence plumes going back in time](examples/output/china_backtrack.gif)
+<p align="center"><img src="examples/output/us_backtrack.gif" alt="the seven influence plumes going back in time"></p>
 
 ## What you get
 
@@ -110,12 +107,6 @@ against, so the tests state properties: the influence is never negative, it sums
 while it is inside the domain, and footprint × emission is what the emission adds in a MINT
 forward run, within 3%.
 
-**Reciprocity on real meteorology.** Forward tagged tracers from nine source regions against
-backward footprints at four cities, on 96 hours of WRF records. For the pairs above 10 ppb the
-correlation is 0.988, the median backward/forward ratio is 0.994, and all are within 25%.
-
-![forward tagged tracers against backward footprints, every source-receptor pair](examples/output/china_reciprocity.png)
-
 **Against HYSPLIT on the same WRF records.** HYSPLIT as it comes and REWIND do not agree: after
 96 hours their mean positions are 400 to 1900 km apart in the China case. The horizontal winds
 are the same, so the difference is in the vertical: the vertical wind HYSPLIT is given, and its
@@ -123,8 +114,8 @@ turbulence. Where neither matters much the two agree to 17 to 48 km.
 
 ![the share of the observed air above each cell 48 hours back, REWIND and three HYSPLIT runs](examples/output/hysplit_plume_48h.png)
 
-All tables, the 3 x 3 receptor, the refined grid and the hybrid start:
-[docs/validation.md](docs/validation.md). The HYSPLIT comparison for China and the United
+All tables, the reciprocity test on real meteorology, the 3 x 3 receptor, the refined grid and
+the hybrid start: [docs/validation.md](docs/validation.md). The HYSPLIT comparison for China and the United
 States: [docs/hysplit.md](docs/hysplit.md).
 
 ## Examples
@@ -134,18 +125,21 @@ figure are in [docs/examples.md](docs/examples.md).
 
 | script | what it does | on a CPU |
 |---|---|---|
+| `examples/03_us_wrf.py` | seven US cities, 96 hours back | ~9 min |
 | `examples/01_china_wrf.py` | four Chinese cities, 96 hours back | ~8 min |
 | `examples/02_why_not_backprop.py` | the derivative of MINT against the backward run | ~1 min |
-| `examples/03_us_wrf.py` | seven US cities, 96 hours back | ~9 min |
 | `examples/04_reciprocity.py` | forward tagged tracers against backward footprints | ~35 min |
 | `examples/05_site_series.py` | one site observed every day for a week | ~20 min |
 | `examples/06_hysplit.py` | REWIND against HYSPLIT on the same WRF met | |
 | `examples/07_aerosol.py` | a gas, smoke and dust at one city, with DepConv's removal | ~10 min |
 | `examples/08_gas_deposition.py` | gases with dry and wet deposition at one city | ~17 min |
 
-The seven US plumes going back hour by hour:
+Four Chinese cities: where the surface air was 24 to 96 hours earlier, and the four plumes going
+back hour by hour, each city in its own colour, with the mean back trajectories:
 
-![the seven influence plumes going back in time](examples/output/us_backtrack.gif)
+![where the surface air of four cities was, 24 to 96 hours earlier](examples/output/china_influence.png)
+
+<p align="center"><img src="examples/output/china_backtrack.gif" alt="the four influence plumes going back in time"></p>
 
 The footprint of each observation on surface emissions, and the same for a gas, smoke, fine
 and coarse dust at Beijing:
@@ -163,30 +157,10 @@ back took 359 to 586 s per run on an NVIDIA GeForce RTX 4070 Ti
 | page | what is in it |
 |---|---|
 | [docs/usage.md](docs/usage.md) | every option of `backtrack` and `backtrack_series`, and the layout of the repository |
-| [docs/how_it_works.md](docs/how_it_works.md) | the backward step, the hybrid start, why not backprop |
+| [docs/how_it_works.md](docs/how_it_works.md) | the backward step, the hybrid start, why not backprop, notes |
 | [docs/validation.md](docs/validation.md) | property tests, reciprocity on real meteorology, 3 x 3 receptors, refined grid, hybrid start |
 | [docs/hysplit.md](docs/hysplit.md) | the comparison with HYSPLIT 5.2.1 for China and the United States |
 | [docs/examples.md](docs/examples.md) | the examples on real meteorology with their tables and figures, and the GPU timing |
-
-## Limits
-
-- **Transport only.** No convection or chemistry, and no wet or dry deposition of its own.
-  The result is where the *air* came from, which is the answer for a long-lived tracer such
-  as CO over a few days and not for a short-lived species. A tracer that is removed on the way
-  needs the removal given as a function (`removal`), as the aerosol example does with DepConv.
-- **On the model grid.** The plume is at least a few cells wide from the scheme's own
-  numerical spreading, so it is broader than a single HYSPLIT trajectory, and structure below
-  the grid distance is not there.
-- **The footprint puts an emission into the surface layer** at the end of each step, or over
-  the lowest layers with `emission_weights`. With a thin surface layer the cells next to the
-  receptor carry very large values.
-- **The hybrid start is a sample.** Before the hand-over the maps are counts of particles, and
-  the particles' winds, taken linearly between the cell faces, are not exactly mass-consistent
-  the way the grid step is. The real-meteorology trial in [docs/validation.md](docs/validation.md#hybrid-start-experimental) shows no gain from it.
-- **Many receptors cost memory.** Each is one tracer of the full grid; hundreds have to be run
-  in groups.
-- **The mean position is not a trajectory of one parcel.** Where the plume splits, the centre
-  can lie between the branches.
 
 ## Part of the JaxREAM family
 
@@ -202,6 +176,6 @@ Mozilla Public License 2.0. See `LICENSE`.
 &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/uwyo_logo_dark.svg">
-  <img src="assets/uwyo_logo.svg" height="60" align="middle" alt="University of Wyoming">
+  <img src="assets/uwyo_logo.svg" height="100" align="middle" alt="University of Wyoming">
 </picture>
 </div>

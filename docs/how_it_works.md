@@ -54,3 +54,24 @@ and the derivative of the code follows every switch: it comes out noisy, partly 
 different for every forward field. That is the right gradient for an inversion and not a
 picture of where air came from, so REWIND runs the transport backward instead.
 `examples/02_why_not_backprop.py` prints the numbers.
+
+## Notes
+
+- **No convection or chemistry, and no deposition of its own.** Without a removal the result
+  is where the *air* came from, which is the answer for a long-lived tracer such as CO over a
+  few days and not for a short-lived species. A tracer that is removed on the way needs the
+  removal given as a function (`removal`), as the [examples](examples.md) do with DepConv:
+  wet deposition and settling of aerosol, dry and wet deposition of gases.
+- **On the model grid.** The plume is at least a few cells wide from the scheme's own
+  numerical spreading, so it is broader than a single HYSPLIT trajectory, and structure below
+  the grid distance is not there.
+- **The footprint puts an emission into the surface layer** at the end of each step, or over
+  the lowest layers with `emission_weights`. With a thin surface layer the cells next to the
+  receptor carry very large values.
+- **The hybrid start is a sample.** Before the hand-over the maps are counts of particles, and
+  the particles' winds, taken linearly between the cell faces, are not exactly mass-consistent
+  the way the grid step is. The real-meteorology trial in [validation.md](validation.md#hybrid-start-experimental) shows no gain from it.
+- **Many receptors cost memory.** Each is one tracer of the full grid; hundreds have to be run
+  in groups.
+- **The mean position is not a trajectory of one parcel.** Where the plume splits, the centre
+  can lie between the branches.
