@@ -5,19 +5,19 @@
 **Where did the air in a grid box come from?** MINT's transport run backward in time.
 
 <p>
-  <a href="LICENSE"><img alt="license: MPL 2.0" src="https://img.shields.io/badge/license-MPL%202.0-6366F1?style=flat-square"></a>
-  <img alt="python: 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white">
-  <img alt="built with: JAX" src="https://img.shields.io/badge/built%20with-JAX-0EA5E9?style=flat-square">
-  <img alt="runs on: GPU | CPU" src="https://img.shields.io/badge/runs%20on-GPU%20%7C%20CPU-10B981?style=flat-square">
+  <a href="LICENSE"><img alt="license: MPL 2.0" src="https://img.shields.io/badge/license-MPL%202.0-1F3A5F?style=flat-square"></a>
+  <img alt="python: 3.11+" src="https://img.shields.io/badge/python-3.11%2B-1F3A5F?style=flat-square&logo=python&logoColor=white">
+  <img alt="built with: JAX" src="https://img.shields.io/badge/built%20with-JAX-1F3A5F?style=flat-square">
+  <img alt="runs on: GPU | CPU" src="https://img.shields.io/badge/runs%20on-GPU%20%7C%20CPU-1F3A5F?style=flat-square">
 </p>
 
 <p>
-  <a href="#-install"><b>Install</b></a> ·
-  <a href="#-use"><b>Use</b></a> ·
-  <a href="#-how-it-works"><b>How it works</b></a> ·
-  <a href="#-checks"><b>Checks</b></a> ·
-  <a href="#-examples-on-real-meteorology"><b>Examples</b></a> ·
-  <a href="#-limits"><b>Limits</b></a>
+  <a href="#install"><b>Install</b></a> ·
+  <a href="#use"><b>Use</b></a> ·
+  <a href="#how-it-works"><b>How it works</b></a> ·
+  <a href="#checks"><b>Checks</b></a> ·
+  <a href="#examples-on-real-meteorology"><b>Examples</b></a> ·
+  <a href="#limits"><b>Limits</b></a>
 </p>
 
 </div>
@@ -33,7 +33,7 @@ chemistry yet, and no deposition of its own: a removal can be given to it as a f
 
 ![where the surface air of four cities was, 24 to 96 hours earlier](examples/output/china_influence.png)
 
-## 📤 What you get
+## What you get
 
 For each observation (a *receptor*), at every saved time back:
 
@@ -49,7 +49,7 @@ For each observation (a *receptor*), at every saved time back:
 The influence is 1 in the receptor box at the observation time, it is never negative, and while
 all of it is inside the domain it sums to 1.
 
-## 🚀 Use
+## Use
 
 ```python
 import datetime as dt
@@ -103,7 +103,7 @@ rewind.save(result, "beijing.npz")
 
 Arrays are MINT's: `(nx, ny, nz)`, model top first, surface last.
 
-## 🔧 How it works
+## How it works
 
 A transport step that conserves tracer mass and keeps a uniform mixing ratio uniform has a
 simple reverse: the same step with the winds reversed, applied to the influence per unit of air
@@ -158,7 +158,7 @@ different for every forward field. That is the right gradient for an inversion a
 picture of where air came from, so REWIND runs the transport backward instead.
 `examples/02_why_not_backprop.py` prints the numbers.
 
-## ✅ Checks
+## Checks
 
 `pytest tests -q`: 49 tests, about 3 minutes on a CPU. There is no reference code to compare
 against, so the tests state properties (`tests/test_backtrack.py`), on synthetic met with a
@@ -515,7 +515,7 @@ Three notes on running HYSPLIT on these files.
   lack, so each day is first copied into a small file that has them. The conversion takes 10
   minutes per day of met, and each HYSPLIT run up to 18 minutes.
 
-## 🌍 Examples on real meteorology
+## Examples on real meteorology
 
 Both examples use the post-processed WRF files JaxREAM runs on (half-hourly records), release
 the surface air of several cities at 2018-03-03 00 UTC as hourly means, and go 96 hours back.
@@ -777,7 +777,7 @@ removal step. The same job was not run on a CPU, so there is no measured speed-u
 CPU timings above (about 50 s per tracer for 96 hours) it would take roughly 45 minutes per
 run. The GPU and CPU results were not compared with each other.
 
-## 🚧 Limits
+## Limits
 
 - **Transport only.** No convection or chemistry, and no wet or dry deposition of its own.
   The result is where the *air* came from, which is the answer for a long-lived tracer such
@@ -797,7 +797,7 @@ run. The GPU and CPU results were not compared with each other.
 - **The mean position is not a trajectory of one parcel.** Where the plume splits, the centre
   can lie between the branches.
 
-## 📦 Install
+## Install
 
 REWIND needs [MINT](https://github.com/fzhao70/MINT). `periodic_x=True` needs a MINT version
 that has that option; a regional run does not.
@@ -807,7 +807,7 @@ pip install -e .            # needs mint
 pip install -e ".[wrf]"     # and netCDF4, for the WRF reader
 ```
 
-## 📁 Layout
+## Layout
 
 ```
 REWIND/
@@ -831,10 +831,17 @@ REWIND/
     output/                     the figures shown above
 ```
 
-## 🔗 Part of the JaxREAM family
+## Part of the JaxREAM family
 
 Part of the JaxREAM family: [JaxREAM](https://github.com/fzhao70/JaxREAM) · [MINT](https://github.com/fzhao70/MINT) · [SMVGEAR](https://github.com/fzhao70/SMVGEAR) · [DepConv](https://github.com/fzhao70/DepConv) · [FastJ](https://github.com/fzhao70/FastJ) · [EMIS_GEOS](https://github.com/fzhao70/EMIS_GEOS) · [Chem_Grid](https://github.com/fzhao70/Chem_Grid)
 
-## 📄 License
+## License
 
 Mozilla Public License 2.0. See `LICENSE`.
+
+<div align="center">
+<br>
+<img src="assets/figure03_bg.png" width="120" alt="Atmospheric Chemistry, Wang Group, Georgia Tech">
+<br>
+<sub>Atmospheric Chemistry · Wang Group · Georgia Tech</sub>
+</div>
