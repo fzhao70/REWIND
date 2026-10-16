@@ -107,6 +107,15 @@ against, so the tests state properties: the influence is never negative, it sums
 while it is inside the domain, and footprint × emission is what the emission adds in a MINT
 forward run, within 3%.
 
+**Against observed CO.** Footprint x CO inventory + the CO carried in, with nothing fitted,
+against hourly monitors at 12 Chinese cities (March and April 2018) and 12 US cities: 10-13%
+low, about 90% of the Chinese hours within a factor of 2. MINT run forward with the same inputs
+has the same misfit, and REWIND follows it pair by pair with r 0.98-0.99, a few per cent low
+because MINT forward itself is not exactly additive. The full evaluation:
+[docs/evaluation.md](docs/evaluation.md).
+
+![REWIND backward against MINT forward at 12 Chinese cities, every observed hour of March 2018](examples/output/co_forward_backward.png)
+
 **Against HYSPLIT on the same WRF records.** HYSPLIT as it comes and REWIND do not agree: after
 96 hours their mean positions are 400 to 1900 km apart in the China case. The horizontal winds
 are the same, so the difference is in the vertical: the vertical wind HYSPLIT is given, and its
@@ -133,6 +142,9 @@ figure are in [docs/examples.md](docs/examples.md).
 | `examples/06_hysplit.py` | REWIND against HYSPLIT on the same WRF met | |
 | `examples/07_aerosol.py` | a gas, smoke and dust at one city, with DepConv's removal | ~10 min |
 | `examples/08_gas_deposition.py` | gases with dry and wet deposition at one city | ~17 min |
+| `examples/09_co_observed.py` | footprint x CO inventory against observed CO, China or US | ~2 h 45 min per day (GPU: 4 min) |
+| `examples/10_co_forward.py` | MINT forward with the same inputs, against the backward values | |
+| `examples/11_forward_linearity.py` | additivity of MINT forward, and its exact derivative | |
 
 Four Chinese cities: where the surface air was 24 to 96 hours earlier, and the four plumes going
 back hour by hour, each city in its own colour, with the mean back trajectories:
@@ -158,6 +170,7 @@ back took 359 to 586 s per run on an NVIDIA GeForce RTX 4070 Ti
 |---|---|
 | [docs/usage.md](docs/usage.md) | every option of `backtrack` and `backtrack_series`, and the layout of the repository |
 | [docs/how_it_works.md](docs/how_it_works.md) | the backward step, the hybrid start, why not backprop, notes |
+| [docs/evaluation.md](docs/evaluation.md) | CO at Chinese and US monitors, backward against forward, why they differ by a few per cent, speed |
 | [docs/validation.md](docs/validation.md) | property tests, reciprocity on real meteorology, 3 x 3 receptors, refined grid, hybrid start |
 | [docs/hysplit.md](docs/hysplit.md) | the comparison with HYSPLIT 5.2.1 for China and the United States |
 | [docs/examples.md](docs/examples.md) | the examples on real meteorology with their tables and figures, and the GPU timing |

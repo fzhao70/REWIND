@@ -86,7 +86,8 @@ With the CO inventory at 12 Chinese cities, March 2018, footprint x emission is 
 run forward with the same emission (median 0.955, `examples/10_co_forward.py`). A backward run
 can only match a forward run exactly if the forward run is linear in what it carries. Walcek's
 scheme is not: in every cell it chooses how to shape the flux from the field it moves.
-`examples/11_forward_linearity.py` measures this two ways.
+`examples/11_forward_linearity.py` measures this two ways. The whole CO evaluation, against the
+monitors as well, is in [evaluation.md](evaluation.md).
 
 **Additivity of MINT forward** (15-21 March, 672 observed hours, four emitted tracers):
 
