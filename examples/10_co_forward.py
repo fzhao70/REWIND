@@ -238,8 +238,8 @@ def main():
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5.4), dpi=130)
     for ax, x, y, title in (
-        (axes[0], f_emit, b_emit, "CO from the inventory"),
-        (axes[1], f_carry, b_carry, "CO carried from before the start of the met"),
+        (axes[0], f_emit, b_emit, "CO from the inventory\n(emitted during the run)"),
+        (axes[1], f_carry, b_carry, "CO carried in from before the run\n(GEOS-Chem field + boundary)"),
     ):
         ax.scatter(x, y, s=6, c=site, cmap="tab20", alpha=0.6, lw=0)
         lo, hi = min(x.min(), y.min()), max(x.max(), y.max())
@@ -248,7 +248,7 @@ def main():
         ax.set_yscale("log")
         ax.set_xlabel("MINT forward (ppb)")
         ax.set_ylabel("REWIND backward (ppb)")
-        ax.set_title(f"{title}: {len(x)} pairs, r = {np.corrcoef(x, y)[0, 1]:.3f}", fontsize=10)
+        ax.set_title(f"{title}, {len(x)} pairs, r = {np.corrcoef(x, y)[0, 1]:.3f}", fontsize=10)
     fig.tight_layout()
     path = os.path.join(OUT, a.figure)
     fig.savefig(path)
