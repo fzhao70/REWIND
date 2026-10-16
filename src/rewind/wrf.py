@@ -45,8 +45,17 @@ RECORD_SECONDS = 1800.0
 
 
 def day_file(wrf_dir, day):
-    """Path of the file of one UTC day."""
-    return os.path.join(wrf_dir, f"wrfout_d01_{day:%Y-%m-%d}_mean.nc")
+    """Path of the file of one UTC day: ``wrfout_d01_YYYY-MM-DD_mean.nc``, or when that is not
+    there WRF's own daily history file (``..._00:00:00`` or ``..._00_00_00``) with the same 48
+    half-hour records, as JaxREAM's reader does.
+    """
+    stem = os.path.join(wrf_dir, f"wrfout_d01_{day:%Y-%m-%d}")
+    path = f"{stem}_mean.nc"
+    if not os.path.exists(path):
+        for alt in (f"{stem}_00:00:00", f"{stem}_00_00_00"):
+            if os.path.exists(alt):
+                return alt
+    return path
 
 
 def _crop(a, margin):

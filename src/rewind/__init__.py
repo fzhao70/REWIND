@@ -17,11 +17,13 @@ import mint  # noqa: F401  (enables float64 in JAX, which the tracer state needs
 __version__ = "0.1.0"
 
 __all__ = [
+    "Adjoint",
     "Backtrack",
     "Receptor",
     "Records",
     "Series",
     "__version__",
+    "adjoint",
     "backtrack",
     "backtrack_series",
     "contribution",
@@ -35,5 +37,6 @@ __all__ = [
 ]
 
 from . import refine
+from .adjoint import Adjoint, adjoint
 from .core import Backtrack, Receptor, Records, backtrack, contribution, load, save, track
 from .series import Series, backtrack_series, load_series, residence, save_series

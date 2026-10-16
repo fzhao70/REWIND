@@ -21,7 +21,8 @@ mass. With ``m`` the air mass of a cell (pressure thickness times area), one bac
 This is a run of MINT itself, so it costs what a forward run costs and stores nothing. It is
 not the derivative of MINT's code (``jax.grad``): Walcek's limiter makes that derivative noisy
 and partly negative, which is right for an inversion and useless as a picture of where air came
-from (``examples/02_why_not_backprop.py`` prints the comparison).
+from (``examples/02_why_not_backprop.py`` prints the comparison). That derivative, taken about
+a forward run, is :func:`rewind.adjoint`, for checks.
 
 The met is used in REAM's held-record form, the one JaxREAM runs forward: within record ``r``
 every sub-step starts from ``dp[r]`` and the pressure tendency is ``(dp[r] - dp[r-1]) /

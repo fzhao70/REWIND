@@ -102,7 +102,7 @@ are in [docs/how_it_works.md](docs/how_it_works.md).
 
 ## Checks
 
-`pytest tests -q`: 49 tests, about 3 minutes on a CPU. There is no reference code to compare
+`pytest tests -q`: 56 tests, about 3 minutes on a CPU. There is no reference code to compare
 against, so the tests state properties: the influence is never negative, it sums to 1 to 1e-7
 while it is inside the domain, and footprint × emission is what the emission adds in a MINT
 forward run, within 3%.

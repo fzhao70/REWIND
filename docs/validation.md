@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md)
 
-`pytest tests -q`: 49 tests, about 3 minutes on a CPU. There is no reference code to compare
+`pytest tests -q`: 56 tests, about 3 minutes on a CPU. There is no reference code to compare
 against, so the tests state properties (`tests/test_backtrack.py`), on synthetic met with a
 pressure that changes in time, a varying map factor and Kz mixing:
 
@@ -79,6 +79,37 @@ Shanghai after 24 hours from the Yangtze Delta, the worst large pair with one ce
 forward and 8.21 backward (ratio 0.82; one cell: 9.39 and 6.33, ratio 0.67). The one other large pair
 that missed by more than 25%, Guangzhou after 72 hours from the Taiwan Strait, is still there
 (5.88 forward, 4.33 backward). The backward run took 1139 s for 16 receptors (one cell: 1042 s).
+
+## Why backward and forward differ by a few per cent
+
+With the CO inventory at 12 Chinese cities, March 2018, footprint x emission is 4.5% below MINT
+run forward with the same emission (median 0.955, `examples/10_co_forward.py`). A backward run
+can only match a forward run exactly if the forward run is linear in what it carries. Walcek's
+scheme is not: in every cell it chooses how to shape the flux from the field it moves.
+`examples/11_forward_linearity.py` measures this two ways.
+
+**Additivity of MINT forward** (15-21 March, 672 observed hours, four emitted tracers):
+
+| check | median | 5 to 95% | range |
+|---|---|---|---|
+| (city cell only + every other cell) / all together | 0.968 | 0.896 to 1.033 | 0.83 to 1.15 |
+| 2 x (half of the emission) / all | 1.0000 | 0.9997 to 1.0003 | 0.9975 to 1.0014 |
+
+MINT forward scales exactly with the emission but does not add up: the same emission split in
+two runs gives about 3% less at the city than in one. City by city, the backward/forward ratio
+follows this (correlation 0.82 over the 12 city medians): Beijing, Shijiazhuang and Xi'an lose
+5% on splitting and are where REWIND is lowest (0.89 to 0.90); Zhengzhou, Shenyang, Nanjing and
+Wuhan lose 1-2% and are at 0.96 to 0.99. The share of the city's own cell in the CO hardly
+matters (correlation 0.11).
+
+**Against the exact adjoint** (18 March, 12 cities x 06 and 18 UTC): the derivative of each
+observation back through the forward run (`rewind.adjoint`, `jax.vjp` step by step) times the
+emission gives the forward value to 1e-6 (0.999999 to 1.000001). REWIND against it: median
+0.925 (0.77 to 1.06) on this day, 0.90 for the city's own cell and 0.92 for every other cell; in
+the first hour the own-cell footprints agree (06 UTC 0.96 to 1.01). The adjoint uses the limiter
+decisions the forward run made on the CO field; REWIND's backward run makes its own, on the
+influence. That, and not a loss in the bookkeeping, is the difference, and it is of the size of
+MINT's own non-additivity.
 
 ## Backward run on a refined grid (experimental)
 

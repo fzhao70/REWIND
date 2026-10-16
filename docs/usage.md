@@ -35,6 +35,16 @@
   particles instead of onto the grid, `handover_hours` (default 6) is how long after the
   observation time they are carried before they are put onto the grid, and `seed` (default 0)
   makes a run repeat exactly. `particles=0` is the plain grid run. See [How it works](how_it_works.md#hybrid-start-particles-first-the-grid-after-experimental).
+* **The exact adjoint of a forward run (for checks).** `rewind.adjoint(receptors, met, grid,
+  emission, dt=..., steps_per_record=..., topk=...)` runs MINT forward with `emission` (a map,
+  or a function of the step) and an optional starting field `initial`, then the derivative of
+  every observation back through that run with `jax.vjp`. Its footprint times that emission is
+  the forward value to about 1e-6 (`emitted` against `forward` in the result), which
+  `backtrack` is not: `backtrack` moves the influence with the limiter deciding from the
+  influence itself, so it is within a few per cent of the forward run. The adjoint footprint
+  belongs to the emission of its forward run, can be negative in places, and costs a forward
+  run plus about 3 to 5 times one (the field at every record start is kept in host memory;
+  `batch` limits how many receptors share a pass). `examples/11_forward_linearity.py` uses it.
 
 Arrays are MINT's: `(nx, ny, nz)`, model top first, surface last.
 
@@ -43,11 +53,12 @@ Arrays are MINT's: `(nx, ny, nz)`, model top first, surface last.
 ```
 REWIND/
   src/rewind/core.py            backtrack, Receptor, Backtrack, track, contribution, save, load
+  src/rewind/adjoint.py         adjoint: the exact derivative of a MINT forward run (for checks)
   src/rewind/particles.py       the hybrid start: particles first, the grid after (experimental)
   src/rewind/refine.py          backward run on a refined grid (experimental)
   src/rewind/series.py          backtrack_series, residence: one site, many observation times
   src/rewind/wrf.py             WRFRecords: WRF files as met records
-  tests/                        49 tests
+  tests/                        56 tests
   examples/
     01_china_wrf.py             four Chinese cities
     02_why_not_backprop.py      the derivative of MINT against the backward run
@@ -58,6 +69,9 @@ REWIND/
     hysplit_tools.py            WRF records to HYSPLIT's format, running and reading HYSPLIT
     07_aerosol.py               a gas, smoke and dust at one city, with DepConv's removal
     08_gas_deposition.py        gases with dry and wet deposition at one city
+    09_co_observed.py           footprint x CO inventory against CNEMC / EPA AQS monitors
+    10_co_forward.py            MINT forward with the same CO, against 09
+    11_forward_linearity.py     additivity of MINT forward, and REWIND against the exact adjoint
     city_backtrack.py           shared code of the two city examples (not run directly)
     output/                     the figures of the README and the docs
 ```
