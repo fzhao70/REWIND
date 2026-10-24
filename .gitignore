@@ -8,3 +8,6 @@ dist/
 
 # local runs and met caches
 runs/
+
+# figure PDFs are made with the PNGs but not kept in git
+examples/output/*.pdf

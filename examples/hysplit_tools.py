@@ -8,10 +8,13 @@ Windows programs are called as they are; from Linux they run through WSL.
 Three steps:
 
 * :func:`convert_met` writes the WRF records in HYSPLIT's ARL format with HYSPLIT's own
-  ``arw2arl``. The post-processed ``wrfout_d01_YYYY-MM-DD_mean.nc`` files lack the global
-  attributes and the ``XTIME`` variable ``arw2arl`` asks for, so each day is first copied into a
-  small file that has them (:func:`write_shim`), with the fields untouched. The grid definition
-  ``arw2arl`` writes is then corrected (:func:`set_reference_latitude`).
+  ``arw2arl``. The WRF history files (``wrfout_d01_YYYY-MM-DD_00:00:00``, half-hourly
+  snapshots) have the global attributes and the ``XTIME`` variable ``arw2arl`` asks for, but
+  they are NetCDF-4 (compressed) and the Windows ``arw2arl`` reads only classic NetCDF, and
+  it cannot open a name with colons. So each day is first copied into a classic NetCDF file
+  with the fields HYSPLIT uses, the attributes and the time stamps as they are
+  (:func:`write_shim`). The grid definition ``arw2arl`` writes is then corrected
+  (:func:`set_reference_latitude`). The days are converted side by side.
 * :func:`run_dispersion` and :func:`run_trajectories` write ``CONTROL`` and ``SETUP.CFG`` and
   run ``hycs_std`` and ``hyts_std`` backward in time.
 * :func:`read_pardump` and :func:`read_tdump` read the particle positions and the
@@ -25,13 +28,17 @@ import os
 import shutil
 import struct
 import subprocess
+import tempfile
 
 import numpy as np
 
+from rewind import wrf
+
 RECORD_MINUTES = 30
-# REWIND holds the record stamped t from t to t + 30 min. HYSPLIT interpolates linearly between
-# the times of its records, so each record is given the middle of the interval it is held for.
-STAMP_OFFSET_MINUTES = 15
+# The records are snapshots: each belongs to its own time stamp, and HYSPLIT interpolates
+# linearly between them. (Half-hour means, which the earlier comparison used, were stamped at
+# the middle of the half hour; there is no such offset here.)
+STAMP_OFFSET_MINUTES = 0
 
 FIELDS_3D = ("P", "PB", "T", "U", "V", "W", "QVAPOR")
 FIELDS_2D = (
@@ -54,15 +61,21 @@ EARTH_RADIUS = 6370000.0  # m, WRF's sphere
 
 
 def day_file(wrf_dir, day):
-    return os.path.join(wrf_dir, f"wrfout_d01_{day:%Y-%m-%d}_mean.nc")
+    """The history file of one UTC day: ``wrfout_d01_YYYY-MM-DD_00:00:00``, or the
+    post-processed ``..._mean.nc`` where that is what the folder has.
+    """
+    return wrf.day_file(wrf_dir, day)
 
 
 def write_shim(src, dst, first=0, last=None):
-    """Copy records ``first..last`` (inclusive) of one WRF day file into a file ``arw2arl``
-    can read. Only the fields HYSPLIT uses are copied, unchanged.
+    """Copy records ``first..last`` (inclusive) of one WRF day file into a classic-NetCDF file
+    ``arw2arl`` can read. Only the fields HYSPLIT uses are copied, unchanged, with the time
+    stamps and the global attributes of the source.
 
-    Added: ``XTIME``, the time stamps moved to the middle of each half hour, and the global
-    attributes of a wrfout file (integer ``MAP_PROJ``, ``CEN_LAT``, ``CEN_LON``).
+    A history file already has what ``arw2arl`` needs (``XTIME``, ``MAP_PROJ``, ``CEN_LAT``,
+    ``CEN_LON``, ...) and nothing is changed. A file that lacks them (the post-processed
+    half-hour means) gets them: ``XTIME`` from the time stamps moved by ``STAMP_OFFSET_MINUTES``
+    and the attributes of a wrfout file.
     """
     import netCDF4
 
@@ -81,13 +94,21 @@ def write_shim(src, dst, first=0, last=None):
 
         stamps = netCDF4.chartostring(a.variables["Times"][sel])
         times = [dt.datetime.strptime(str(s), "%Y-%m-%d_%H:%M:%S") for s in np.atleast_1d(stamps)]
-        times = [t + dt.timedelta(minutes=STAMP_OFFSET_MINUTES) for t in times]
+        shift = dt.timedelta(minutes=STAMP_OFFSET_MINUTES)
+        times = [t + shift for t in times]
         out = b.createVariable("Times", "S1", ("Time", "DateStrLen"))
         text = [f"{t:%Y-%m-%d_%H:%M:%S}".encode() for t in times]
         out[:] = np.frombuffer(b"".join(text), "S1").reshape(n, 19)
-        midnight = dt.datetime.combine(times[0].date(), dt.time())
-        xtime = b.createVariable("XTIME", "f4", ("Time",))
-        xtime[:] = [(t - midnight).total_seconds() / 60.0 for t in times]
+        if "XTIME" in a.variables:
+            xtime = b.createVariable("XTIME", "f4", ("Time",))
+            xtime[:] = np.asarray(a.variables["XTIME"][sel]) + STAMP_OFFSET_MINUTES
+            for k in a.variables["XTIME"].ncattrs():
+                if k not in ("_FillValue",):
+                    xtime.setncattr(k, a.variables["XTIME"].getncattr(k))
+        else:
+            midnight = dt.datetime.combine(times[0].date(), dt.time())
+            xtime = b.createVariable("XTIME", "f4", ("Time",))
+            xtime[:] = [(t - midnight).total_seconds() / 60.0 for t in times]
         ptop = b.createVariable("P_TOP", "f4", ("Time",))
         ptop[:] = np.asarray(a.variables["P_TOP"][sel]).reshape(n)
 
@@ -96,17 +117,22 @@ def write_shim(src, dst, first=0, last=None):
             w = b.createVariable(name, "f4", v.dimensions)
             w[:] = v[sel]
 
-        lat = np.asarray(a.variables["XLAT"][0])
-        lon = np.asarray(a.variables["XLONG"][0])
-        ny, nx = lat.shape
-        if nx % 2 == 0 or ny % 2 == 0:
-            raise ValueError("the grid centre is not a cell centre: set CEN_LAT, CEN_LON by hand")
-        b.setncattr("TITLE", str(a.getncattr("TITLE")))
-        b.setncattr("MAP_PROJ", np.int32(1))  # Lambert conformal
-        b.setncattr("CEN_LAT", np.float32(lat[ny // 2, nx // 2]))
-        b.setncattr("CEN_LON", np.float32(lon[ny // 2, nx // 2]))
-        for name in ("STAND_LON", "TRUELAT1", "TRUELAT2", "DX", "DY"):
-            b.setncattr(name, np.float32(a.getncattr(name)))
+        for k in a.ncattrs():
+            v = a.getncattr(k)
+            if isinstance(v, str) or np.ndim(v) == 0:
+                b.setncattr(k, v)
+        if "MAP_PROJ" not in a.ncattrs():
+            lat = np.asarray(a.variables["XLAT"][0])
+            lon = np.asarray(a.variables["XLONG"][0])
+            ny, nx = lat.shape
+            if nx % 2 == 0 or ny % 2 == 0:
+                raise ValueError("the grid centre is not a cell centre: set CEN_LAT, CEN_LON")
+            b.setncattr("TITLE", str(a.getncattr("TITLE")))
+            b.setncattr("MAP_PROJ", np.int32(1))  # Lambert conformal
+            b.setncattr("CEN_LAT", np.float32(lat[ny // 2, nx // 2]))
+            b.setncattr("CEN_LON", np.float32(lon[ny // 2, nx // 2]))
+            for name in ("STAND_LON", "TRUELAT1", "TRUELAT2", "DX", "DY"):
+                b.setncattr(name, np.float32(a.getncattr(name)))
     return times
 
 
@@ -161,53 +187,149 @@ def set_reference_latitude(path, latitude):
     return before
 
 
-def convert_met(wrf_dir, start, end, work, hysplit, name="wrf.arl"):
-    """The WRF records that cover ``start..end`` (UTC) as one ARL file ``work/name``.
-
-    One record before ``start`` and one after ``end`` are included, because the stamps sit in
-    the middle of the half hours and HYSPLIT needs a record on each side of every time.
+def _convert_day(day, wrf_dir, start, end, work, hysplit, scratch=None):
+    """One day of records into ``work/day_YYYY-MM-DD/ARLDATA.BIN``. Returns the path and the
+    number of records.
     """
-    os.makedirs(work, exist_ok=True)
     exe = os.path.join(hysplit, "exec", "arw2arl.exe")
-    target = os.path.join(work, name)
-    first_stamp = start - dt.timedelta(minutes=RECORD_MINUTES)
-    last_stamp = end
-    for leftover in ("ARLDATA.CFG", "WRFDATA.CFG", "WRFRAIN.BIN", name):
-        if os.path.exists(os.path.join(work, leftover)):
-            os.remove(os.path.join(work, leftover))
+    folder = os.path.join(work, f"day_{day:%Y-%m-%d}")
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    midnight = dt.datetime.combine(day, dt.time())
+    first = max(0, int((start - midnight).total_seconds() // 60) // RECORD_MINUTES)
+    last = min(47, int((end - midnight).total_seconds() // 60) // RECORD_MINUTES)
+    shim = os.path.join(folder, "wrfshim.nc")
+    # a classic NetCDF file with the time dimension first is written in strides: on the Windows
+    # drives that takes minutes, so it is written on a local disk and moved in one piece
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+        local = os.path.join(tmp, "wrfshim.nc")
+        times = write_shim(day_file(wrf_dir, day), local, first, last)
+        shutil.move(local, shim)
+    text = _run(exe, folder, ["-iwrfshim.nc", "-oARLDATA.BIN"], log=f"arw2arl_{day}.log")
+    done = text.count("Completed:")
+    print(
+        f"  {day}: records {first}..{last}, {times[0]:%m-%d %H:%M}..{times[-1]:%m-%d %H:%M}, "
+        f"arw2arl wrote {done}",
+        flush=True,
+    )
+    if done != len(times):
+        raise RuntimeError(f"arw2arl failed on {day}:\n{text[-2000:]}")
+    os.remove(shim)
+    return os.path.join(folder, "ARLDATA.BIN"), done
 
-    day = first_stamp.date()
+
+def convert_met(wrf_dir, start, end, work, hysplit, name="wrf.arl", workers=None, scratch=None):
+    """The WRF records from ``start`` to ``end`` (UTC, both on a record) as one ARL file
+    ``work/name``.
+
+    The records are snapshots at their own times, so the two ends are enough: HYSPLIT
+    interpolates between the records on both sides of every time it needs. Each day is
+    converted in a folder of its own, all days at once (the rain accumulation ``arw2arl`` keeps
+    between records then starts afresh each day, which does not matter here: HYSPLIT is not
+    asked for wet removal). ``scratch``: a folder on a local disk for the copies of the days
+    (about 1.5 GB each; the default is the system's temporary folder).
+    """
+    import concurrent.futures
+
+    os.makedirs(work, exist_ok=True)
+    target = os.path.join(work, name)
+    if os.path.exists(target):
+        os.remove(target)
+    days = []
+    day = start.date()
+    while day <= end.date():
+        days.append(day)
+        day += dt.timedelta(days=1)
+    # processes, not threads: the NetCDF/HDF5 library is not thread-safe
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers or len(days)) as pool:
+        futures = [
+            pool.submit(_convert_day, d, wrf_dir, start, end, work, hysplit, scratch) for d in days
+        ]
+        parts = [f.result() for f in futures]
     with open(target, "wb") as arl:
-        while day <= last_stamp.date():
-            midnight = dt.datetime.combine(day, dt.time())
-            first = max(0, int((first_stamp - midnight).total_seconds() // 60) // RECORD_MINUTES)
-            last = min(47, int((last_stamp - midnight).total_seconds() // 60) // RECORD_MINUTES)
-            shim = os.path.join(work, "wrfshim.nc")
-            times = write_shim(day_file(wrf_dir, day), shim, first, last)
-            if os.path.exists(os.path.join(work, "ARLDATA.BIN")):
-                os.remove(os.path.join(work, "ARLDATA.BIN"))
-            text = _run(exe, work, ["-iwrfshim.nc", "-oARLDATA.BIN"], log=f"arw2arl_{day}.log")
-            done = text.count("Completed:")
-            print(
-                f"  {day}: records {first}..{last}, {times[0]:%H:%M}..{times[-1]:%H:%M}, "
-                f"arw2arl wrote {done}",
-                flush=True,
-            )
-            if done != len(times):
-                raise RuntimeError(f"arw2arl failed on {day}:\n{text[-2000:]}")
-            with open(os.path.join(work, "ARLDATA.BIN"), "rb") as part:
+        for path, _ in parts:
+            with open(path, "rb") as part:
                 shutil.copyfileobj(part, arl)
-            os.remove(os.path.join(work, "ARLDATA.BIN"))
-            os.remove(shim)
-            day += dt.timedelta(days=1)
+            os.remove(path)
 
     import netCDF4
 
-    with netCDF4.Dataset(day_file(wrf_dir, last_stamp.date()), "r") as ds:
+    with netCDF4.Dataset(day_file(wrf_dir, end.date()), "r") as ds:
         true_latitude = float(ds.getncattr("TRUELAT1"))
     was = set_reference_latitude(target, true_latitude)
     print(f"  grid distance true at {true_latitude:g}N (arw2arl wrote {was:g}N)", flush=True)
     return target
+
+
+def check_conversion(met_file, hysplit, wrf_file, points, *, record=0, work=None, top_hpa=250.0):
+    """Compare what HYSPLIT reads from the ARL file with the WRF file it was made from.
+
+    * Every cell: HYSPLIT's own ``metlatlon`` lists the latitude and longitude it puts on every
+      grid point. The largest distance to the cell centres of the WRF file, the corners
+      included, is returned in cells (``cell_centres``).
+    * At each ``(latitude, longitude)`` of ``points``, moved to the centre of the nearest WRF
+      cell: HYSPLIT's ``profile`` at that position, first record. Returns the largest
+      difference of the ground height, of the surface pressure, and of the pressure of the
+      model levels above 250 hPa (about the lowest 10 km), in hPa, with the WRF file's record
+      ``record``. The grid point ``profile`` uses must be that cell (``wrong_cell``).
+    """
+    import netCDF4
+
+    work = work or os.path.dirname(os.path.abspath(met_file))
+    # the Windows programs take a short relative folder, not a long WSL path
+    folder, name = _met_lines(met_file, work)
+    bin_dir = os.path.join(hysplit, "exec")
+    listing = _run(os.path.join(bin_dir, "metlatlon.exe"), work, [folder, name]).split("\n")
+    table = np.array([row.split() for row in listing[1:] if len(row.split()) == 4], float)
+
+    proj = Lambert(wrf_file)
+    i, j = table[:, 0].astype(int) - 1, table[:, 1].astype(int) - 1
+    di, dj = proj.index(table[:, 2], table[:, 3])
+    cells = float(np.max(np.hypot(di - i, dj - j)))
+
+    out = {"cell_centres": cells, "n_points": len(table), "points": []}
+    with netCDF4.Dataset(wrf_file, "r") as ds:
+        for tag, (la, lo) in enumerate(points, 1):
+            ci, cj = (int(np.rint(a)) for a in proj.index(la, lo))
+            lat, lon = float(proj.lat[ci, cj]), float(proj.lon[ci, cj])
+            _run(
+                os.path.join(bin_dir, "profile.exe"),
+                work,
+                [f"-d{folder}", f"-f{name}", f"-y{lat:.5f}", f"-x{lon:.5f}", f"-p{tag}", "-e1"],
+            )
+            path = os.path.join(work, f"profile_{tag}.txt")
+            with open(path) as f:
+                rows = f.read().splitlines()
+            os.remove(path)
+            used = next(r for r in rows if "Nearest Grid Point" in r)
+            grid_point = tuple(int(v) for v in used.split("(")[1].split(")")[0].split(","))
+            first2d = next(k for k, r in enumerate(rows) if "2D Fields" in r)
+            second = next(k for k, r in enumerate(rows) if "3D Fields" in r)
+            surf = [float(v) for v in rows[first2d + 3].split()]  # label, SHGT, PRSS, ...
+            lev = np.array(
+                [[float(v) for v in r.split()[:2]] for r in rows[second + 3 :] if r.split()],
+            )
+            p_wrf = (
+                np.asarray(ds.variables["P"][record, :, cj, ci], np.float64)
+                + np.asarray(ds.variables["PB"][record, :, cj, ci], np.float64)
+            ) / 100.0
+            n = min(len(p_wrf), len(lev))
+            p_h = lev[:n, 1]
+            up = p_wrf[:n] > top_hpa
+            out["points"].append(
+                {
+                    "cell": (ci, cj),
+                    "lat": lat,
+                    "lon": lon,
+                    "wrong_cell": grid_point != (ci + 1, cj + 1),
+                    "levels": len(lev),
+                    "d_height_m": surf[1] - float(ds.variables["HGT"][record, cj, ci]),
+                    "d_psfc_hpa": surf[2] - float(ds.variables["PSFC"][record, cj, ci]) / 100.0,
+                    "d_p_hpa": float(np.max(np.abs(p_h[up] - p_wrf[:n][up]))),
+                    "d_p_all_hpa": float(np.max(np.abs(p_h - p_wrf[:n]))),
+                }
+            )
+    return out
 
 
 # ---------------------------------------------------------------------------------------------

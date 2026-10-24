@@ -1,0 +1,47 @@
+{
+ "device": "cuda:0",
+ "platform": "gpu",
+ "grid": [
+  169,
+  113,
+  48
+ ],
+ "hours": 12,
+ "rows": [
+  {
+   "receptors": 1,
+   "seconds_per_step": 0.007541005749468847,
+   "seconds_total": 89.78742752800463,
+   "substeps_median": 1.0,
+   "peak_gb": 0.4181404113769531
+  },
+  {
+   "receptors": 8,
+   "seconds_per_step": 0.018100953166140243,
+   "seconds_total": 82.62953216198366,
+   "substeps_median": 1.0,
+   "peak_gb": 0.9059176445007324
+  },
+  {
+   "receptors": 32,
+   "seconds_per_step": 0.06567751899759362,
+   "seconds_total": 91.61707939000917,
+   "substeps_median": 1.0,
+   "peak_gb": 2.7189571857452393
+  },
+  {
+   "receptors": 48,
+   "seconds_per_step": 0.1031907378322406,
+   "seconds_total": 97.80615989299258,
+   "substeps_median": 1.0,
+   "peak_gb": 3.890414237976074
+  },
+  {
+   "receptors": 64,
+   "seconds_per_step": 0.14268505541501023,
+   "seconds_total": 102.89756061899243,
+   "substeps_median": 1.0,
+   "peak_gb": 5.090625047683716
+  }
+ ]
+}

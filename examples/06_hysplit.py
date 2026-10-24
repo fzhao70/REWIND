@@ -39,14 +39,23 @@ to ``examples/output``
 * ``hysplit_numbers.png``: the distance between the mean positions, the mean heights and the
   shared share, hour by hour
 
-(``hysplit_us_...`` for the US case). A mean position or height is left out where less than 5%
+(``hysplit_us_...`` for the US case, or ``--prefix`` followed by ``_plume_<N>h.png`` and
+``_numbers.png``). A mean position or height is left out where less than 5%
 of the observed air is still inside the domain.
 
 Run: python examples/06_hysplit.py --case china --wrf-dir WRF_FOLDER --hysplit HYSPLIT_FOLDER
-     (WRF_FOLDER holds the wrfout_d01_YYYY-MM-DD_mean.nc files of the case; HYSPLIT_FOLDER
-     holds exec/ and bdyfiles/; the Windows programs run from WSL)
-The met conversion (10 minutes a day of met) and the HYSPLIT runs (up to 18 minutes each, all at
-once) are kept in ``--work`` and reused.
+     (WRF_FOLDER holds the wrfout_d01_YYYY-MM-DD_00:00:00 history files of the case, or the
+     post-processed wrfout_d01_YYYY-MM-DD_mean.nc; HYSPLIT_FOLDER holds exec/ and bdyfiles/;
+     the Windows programs run from WSL)
+The met conversion (about 10 minutes, the days at once) and the HYSPLIT runs (up to 20 minutes
+each, all at once) are kept in ``--work`` and reused. After the conversion HYSPLIT's own
+programs are asked where they put the cells and what pressure they read, and the answer is
+compared with the WRF file (``conversion_check.txt`` in ``--work``).
+
+The WRF records are snapshots of the history files: each is given its own time stamp, and
+HYSPLIT interpolates linearly between them. REWIND holds the record stamped t from t to t + 30
+min. (The post-processed half-hour means that an earlier comparison used were stamped at the
+middle of the half hour.)
 """
 
 from __future__ import annotations
@@ -119,6 +128,43 @@ def _rewind(args, cities, records, grid, lat, lon):
     return receptors, res
 
 
+# Extra places for the check of the conversion: high ground, where a wrong height shows
+CHECK_POINTS = {
+    "china": [(32.0, 90.0), (35.0, 95.0), (36.0, 101.0)],  # the Tibetan Plateau
+    "us": [(39.74, -104.99), (40.0, -106.0), (37.0, -119.0)],  # Denver, the Rockies, the Sierra
+}
+
+
+def _check_met(args, cities, met_file, start):
+    """HYSPLIT's cell centres and pressures against the WRF file; printed and kept."""
+    path = os.path.join(os.path.dirname(met_file), "conversion_check.txt")
+    if os.path.exists(path):
+        with open(path) as f:
+            print(f.read(), end="")
+        return
+    points = [(c[1], c[2]) for c in cities] + CHECK_POINTS[args.case]
+    midnight = dt.datetime.combine(start.date(), dt.time())
+    record = int((start - midnight).total_seconds() // 1800)
+    wrf_file = ht.day_file(args.wrf_dir, start.date())
+    r = ht.check_conversion(met_file, args.hysplit, wrf_file, points, record=record)
+    lines = [
+        f"HYSPLIT's {r['n_points']} cell centres against the WRF file: at most "
+        f"{r['cell_centres']:.3f} cell apart",
+        "At the WRF cell nearest to each place, HYSPLIT's profile at the first record minus the "
+        "WRF file's:",
+    ]
+    for (la, lo), p in zip(points, r["points"]):
+        lines.append(
+            f"  {la:6.2f}N {lo:7.2f}E cell {p['cell']}: ground {p['d_height_m']:+6.1f} m, "
+            f"surface pressure {p['d_psfc_hpa']:+5.2f} hPa, level pressure (above 250 hPa) at most "
+            f"{p['d_p_hpa']:4.2f} hPa{'  WRONG CELL' if p['wrong_cell'] else ''}"
+        )
+    text = "\n".join(lines) + "\n"
+    with open(path, "w") as f:
+        f.write(text)
+    print(text, end="")
+
+
 def _hysplit(args, cities, receptors, res, proj, met_file, end):
     """Run HYSPLIT for every city in every way asked for (what is already there is kept).
     Returns the run folder of each ``(run, city)``.
@@ -146,7 +192,7 @@ def _hysplit(args, cities, receptors, res, proj, met_file, end):
                 sources,
                 particles=args.particles,
                 vertical=vertical,
-                setup=setup,
+                setup={**setup, **args.setup_extra},
             )
             if "Complete Hysplit" not in text:
                 raise RuntimeError(f"hycs_std failed for {name}, {run}:\n{text[-1500:]}")
@@ -248,8 +294,19 @@ def _km(lat1, lon1, lat2, lon2):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--case", default="china", choices=list(CASES), help="which cities and grid")
-    ap.add_argument("--wrf-dir", required=True, help="folder of the wrfout_d01_*_mean.nc files")
-    ap.add_argument("--hysplit", required=True, help="HYSPLIT folder (holds exec/ and bdyfiles/)")
+    ap.add_argument(
+        "--wrf-dir", help="folder of the wrfout_d01_* files (history files or half-hour means)"
+    )
+    ap.add_argument("--hysplit", help="HYSPLIT folder (holds exec/ and bdyfiles/)")
+    ap.add_argument(
+        "--plot-only",
+        action="store_true",
+        help="redraw from --result and the HYSPLIT runs kept in --work: no met is read and no "
+        "program is run; only the grid is read, from --latlon-file",
+    )
+    ap.add_argument(
+        "--latlon-file", help="a wrfout file of the same horizontal grid (with --plot-only)"
+    )
     ap.add_argument("--end", default="2018-03-03T00:00", help="observation time, UTC")
     ap.add_argument("--hours", type=int, default=96, help="how far back")
     ap.add_argument("--result", help="REWIND result file: read if it is there, else run and write")
@@ -257,6 +314,25 @@ def main():
         "--work",
         help="folder for the converted met and the HYSPLIT runs (default: runs/hysplit, "
         "runs/hysplit_us)",
+    )
+    ap.add_argument(
+        "--prefix",
+        help="start of the figure names in examples/output (default: hysplit, hysplit_us)",
+    )
+    ap.add_argument(
+        "--met-file",
+        help="an ARL file converted earlier (default: met/wrf.arl in --work, made if missing)",
+    )
+    ap.add_argument(
+        "--hysplit-setup",
+        default="",
+        help="further SETUP.CFG entries for every HYSPLIT run, 'name=value,name=value' "
+        "(e.g. kmix0=200)",
+    )
+    ap.add_argument(
+        "--scratch",
+        help="local folder for the copies of the days made for arw2arl (1.5 GB each; "
+        "default: the system's temporary folder)",
     )
     ap.add_argument("--particles", type=int, default=100000, help="HYSPLIT particles per run")
     ap.add_argument(
@@ -266,26 +342,59 @@ def main():
     )
     args = ap.parse_args()
     _, folder, prefix = CASES[args.case]
+    prefix = args.prefix or prefix
     args.work = os.path.abspath(args.work or os.path.join(HERE, "..", "runs", folder))
     args.runs = args.runs.split(",")
     os.makedirs(OUT, exist_ok=True)
+    if args.plot_only:
+        if not (args.result and os.path.exists(args.result) and args.latlon_file):
+            ap.error("--plot-only needs an existing --result and --latlon-file")
+    elif not (args.wrf_dir and args.hysplit):
+        ap.error("--wrf-dir and --hysplit are required (or --plot-only)")
 
     cities = _cities(args.case)
     end = dt.datetime.fromisoformat(args.end)
     start = end - dt.timedelta(hours=args.hours)
-    records = wrf.WRFRecords(args.wrf_dir, start, args.hours * 2)
-    grid = records.grid(DX)
-    lat, lon = records.lat_lon()
-    proj = ht.Lambert(ht.day_file(args.wrf_dir, start.date()))
+    if args.plot_only:
+        records = grid = None
+        lat, lon = wrf.read_lat_lon(args.latlon_file)
+        proj = ht.Lambert(args.latlon_file)
+    else:
+        records = wrf.WRFRecords(args.wrf_dir, start, args.hours * 2)
+        grid = records.grid(DX)
+        lat, lon = records.lat_lon()
+        proj = ht.Lambert(ht.day_file(args.wrf_dir, start.date()))
     print(f"map projection against the file's cell centres: {proj.check():.1e} cells at most")
 
     receptors, res = _rewind(args, cities, records, grid, lat, lon)
+    if args.plot_only and [(r.i, r.j) for r in res.receptors] != [(r.i, r.j) for r in receptors]:
+        raise SystemExit(f"the receptor cells of {args.result} are not those of this grid")
 
-    met_file = os.path.join(args.work, "met", "wrf.arl")
-    if not os.path.exists(met_file):
-        print("writing the WRF records in HYSPLIT's format:")
-        ht.convert_met(args.wrf_dir, start, end, os.path.dirname(met_file), args.hysplit)
-    works = _hysplit(args, cities, receptors, res, proj, met_file, end)
+    met_file = os.path.abspath(args.met_file or os.path.join(args.work, "met", "wrf.arl"))
+    args.setup_extra = dict(kv.split("=") for kv in args.hysplit_setup.split(",") if kv)
+    if args.plot_only:
+        # only what is kept: nothing is converted and no HYSPLIT program is run
+        works = {}
+        for run in args.runs:
+            for n, city in enumerate(cities):
+                work = os.path.join(args.work, f"{city[0].lower().replace(' ', '_')}_{run}")
+                for need in ("PARDUMP", os.path.join("trajectory", "tdump")):
+                    if not os.path.exists(os.path.join(work, need)):
+                        raise SystemExit(f"--plot-only: {os.path.join(work, need)} is not there")
+                works[run, n] = work
+    else:
+        if not os.path.exists(met_file):
+            print("writing the WRF records in HYSPLIT's format:")
+            ht.convert_met(
+                args.wrf_dir,
+                start,
+                end,
+                os.path.dirname(met_file),
+                args.hysplit,
+                scratch=args.scratch,
+            )
+        _check_met(args, cities, met_file, start)
+        works = _hysplit(args, cities, receptors, res, proj, met_file, end)
 
     nout = args.hours + 1
     hour = np.arange(nout)
@@ -380,151 +489,116 @@ def main():
 
 
 def _plot_plume(cities, runs, res, hys, lat, lon, tlat, tlon, end, t, prefix):
-    import matplotlib
+    import textwrap
+    import warnings
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from city_backtrack import _axes
-    from matplotlib.colors import BoundaryNorm
-    from matplotlib.lines import Line2D
+    import cartopy.crs as ccrs
+    import figstyle as fs
+    from city_backtrack import SHARE_LEVELS, _handles, _map_legend, map_grid
 
+    # a mean position that is undefined (too little air inside) is a gap in the line
+    warnings.filterwarnings("ignore", category=RuntimeWarning, module="shapely")
     nr, ncol = len(cities), 1 + len(runs)
-    levels = [1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1]
-    cmap = plt.get_cmap("magma_r", len(levels) - 1)
-    norm = BoundaryNorm(levels, cmap.N)
-    fig = plt.figure(figsize=(3.5 * ncol + 0.8, 1.72 * nr + 1.0), dpi=110)
-    spec = fig.add_gridspec(
-        nr,
-        ncol + 1,
-        width_ratios=[1] * ncol + [0.04],
-        wspace=0.05,
-        hspace=0.06,
-        top=1.0 - 1.0 / (1.72 * nr + 1.0),
-        bottom=0.55 / (1.72 * nr + 1.0),
-    )
+    fig, axes, cax, anchor = map_grid(nr, ncol, lat, lon, header_mm=7.0)
+    cm, norm = fs.discrete(SHARE_LEVELS, "magma_r", extend="max")
+    pc = ccrs.PlateCarree()
+    label_box = {"bbox": {"fc": "w", "ec": "none", "alpha": 0.75, "pad": 0.8}, "zorder": 7}
     for n, (name, la, lo, _) in enumerate(cities):
         fields = [("REWIND", res.column[t, ..., n], None)]
         fields += [
             (f"HYSPLIT, {RUNS[run][0]}", hys[run, n]["column"][t], hys[run, n]) for run in runs
         ]
         for c, (label, field, h) in enumerate(fields):
-            ax, kw = _axes(fig, spec[n, c], lat, lon)
-            shown = np.where(field >= levels[0], field, np.nan)
-            im = ax.pcolormesh(
-                lon, lat, shown, norm=norm, cmap=cmap, shading="nearest", rasterized=True, **kw
-            )
-            ax.plot(tlon[: t + 1, n], tlat[: t + 1, n], color="k", lw=1.0, **kw)
+            ax = axes[n, c]
+            shown = np.where(field >= SHARE_LEVELS[0], field, np.nan)
+            im = ax.pcolormesh(lon, lat, shown, cmap=cm, norm=norm, shading="nearest",
+                               rasterized=True, transform=pc)  # fmt: skip
+            ax.plot(tlon[: t + 1, n], tlat[: t + 1, n], color="k", lw=0.8, transform=pc, zorder=5)
             if h is not None:
-                ax.plot(
-                    h["lon"][1 : t + 1], h["lat"][1 : t + 1], color="#0072B2", lw=1.1, ls="--", **kw
-                )
+                ax.plot(h["lon"][1 : t + 1], h["lat"][1 : t + 1], color=fs.BLUE, lw=0.8, ls="--",
+                        transform=pc, zorder=5)  # fmt: skip
                 single = h["traj"][h["traj"][:, 0] >= -t]
-                ax.plot(single[:, 2], single[:, 1], color="#009E73", lw=1.0, ls=":", **kw)
-            ax.plot([lo], [la], marker="*", color="c", mec="k", ms=9, **kw)
+                ax.plot(single[:, 2], single[:, 1], color=fs.GREEN, lw=0.8, ls=":",
+                        transform=pc, zorder=5)  # fmt: skip
+            fs.receptor_marker(ax, lo, la)
             if n == 0:
-                ax.set_title(label, fontsize=9.5)
+                ax.set_title(textwrap.fill(label, 22), pad=2)
             if c == 0:
-                ax.text(
-                    0.02,
-                    0.95,
-                    name,
-                    transform=ax.transAxes,
-                    va="top",
-                    fontsize=9,
-                    bbox={"fc": "w", "ec": "none", "alpha": 0.8, "pad": 1.5},
-                )
-    bar = fig.colorbar(
-        im,
-        cax=fig.add_subplot(spec[:, -1]),
-        ticks=levels,
-        extend="max",
-        label="share of the observed air above each cell",
-    )
-    bar.ax.set_yticklabels([f"{v:g}" for v in levels])
-    fig.legend(
-        handles=[
-            Line2D([], [], color="k", lw=1.0, label="mean position, REWIND"),
-            Line2D(
-                [], [], color="#0072B2", lw=1.1, ls="--", label="mean position, HYSPLIT particles"
-            ),
-            Line2D(
-                [],
-                [],
-                color="#009E73",
-                lw=1.0,
-                ls=":",
-                label="HYSPLIT single trajectory from the receptor, no mixing",
-            ),
-        ],
-        loc="lower center",
-        ncol=3,
-        fontsize=9,
-        frameon=False,
-        bbox_to_anchor=(0.5, 0.012),
-    )
-    fig.suptitle(
-        f"Surface air of {end:%Y-%m-%d %H:%M} UTC, {t} hours back, on the same WRF met: REWIND and "
-        f"{len(runs)} HYSPLIT runs",
-        fontsize=11,
-        y=1.0 - 0.45 / (1.72 * nr + 1.0),
-    )
-    path = os.path.join(OUT, f"{prefix}_plume_{t}h.png")
-    fig.savefig(path)
-    plt.close(fig)
+                fs.panel_label(ax, n, name, inside=True, **label_box)
+    fs.colourbar(fig, im, axes, "Share of the observed air above each cell (1)", cax=cax)
+    _map_legend(fig, anchor, _handles(hysplit=True))
+    path = fs.save(fig, os.path.join(OUT, f"{prefix}_plume_{t}h.png"))
     print(f"wrote {path}")
 
 
 def _plot_numbers(cities, runs, res, hys, stats, rheight, end, hours, prefix):
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    import figstyle as fs
     from matplotlib.lines import Line2D
 
     nout = hours + 1
     back = np.arange(nout)
-    fig, axes = plt.subplots(
-        3,
-        len(cities),
-        figsize=(max(13.2, 2.5 * len(cities)), 9.0),
-        dpi=110,
-        sharex=True,
-        sharey="row",
-        constrained_layout=True,
-    )
+    per_block = 4  # cities in a block of three rows
+    nblock = -(-len(cities) // per_block)
+    nrow = 3 * nblock
+    height = min(5.0 + 12.0 + nrow * 31.0, fs.MAX_HEIGHT / fs.MM)
+    fig = fs.figure(width=fs.FULL, height=height * fs.MM)
+    spec = fig.add_gridspec(nrow + 1, per_block, height_ratios=[1] * nrow + [0.2])
+    axes = np.empty((nrow, per_block), dtype=object)
+    for r in range(nrow):
+        for c in range(per_block):
+            axes[r, c] = fig.add_subplot(
+                spec[r, c],
+                sharex=axes[0, 0] if (r, c) != (0, 0) else None,
+                sharey=axes[r % 3, 0] if (r >= 3 or c > 0) else None,
+            )
     for n, (name, *_rest) in enumerate(cities):
-        axes[1, n].plot(back, rheight[:nout, n] / 1e3, color="k", lw=1.6)
+        row, c = 3 * (n // per_block), n % per_block
+        top = axes[row, c]
+        axes[row + 1, c].plot(back, rheight[:nout, n] / 1e3, color="k", lw=1.0)
         for run in runs:
             *_, colour, style = RUNS[run]
             h, s = hys[run, n], stats[run, n]
-            axes[0, n].plot(back, s["distance"], color=colour, ls=style, lw=1.5)
-            axes[1, n].plot(back, h["height"] / 1e3, color=colour, ls=style, lw=1.5)
-            axes[2, n].plot(back[1:], 100 * s["shared3"][1:], color=colour, ls=style, lw=1.5)
-        axes[0, n].set_title(name, fontsize=10)
-        axes[2, n].set_xlabel("hours back")
-    axes[0, 0].set_ylabel("distance between the mean positions\nof REWIND and HYSPLIT (km)")
-    axes[1, 0].set_ylabel("mean height above the ground (km)")
-    axes[2, 0].set_ylabel("share REWIND and HYSPLIT put\nin the same 108 km block (%)")
+            top.plot(back, s["distance"], color=colour, ls=style, lw=1.0)
+            axes[row + 1, c].plot(back, h["height"] / 1e3, color=colour, ls=style, lw=1.0)
+            axes[row + 2, c].plot(back[1:], 100 * s["shared3"][1:], color=colour, ls=style, lw=1.0)
+        block = n // per_block
+        in_block = min(per_block, len(cities) - block * per_block)  # letters skip empty slots
+        for q in range(3):
+            k = 3 * per_block * block + q * in_block + c
+            fs.panel_label(axes[row + q, c], k, name, inside=True)
     for ax in axes.ravel():
         ax.set_xlim(0, hours)
         ax.set_xticks(np.arange(0, hours + 1, 24))
         ax.set_ylim(bottom=0)
-        ax.spines[["top", "right"]].set_visible(False)
-    axes[2, 0].set_ylim(0, 100)
-    handles = [Line2D([], [], color="k", lw=1.6, label="REWIND")]
+    axes[2, 0].set_ylim(0, 115)  # the room above 100 % is for the panel labels
+    for r in (0, 1):  # and the same room above the curves
+        axes[r, 0].set_ylim(0, 1.15 * axes[r, 0].get_ylim()[1])
+    for b in range(nblock):
+        axes[3 * b, 0].set_ylabel("Distance between\nmean positions (km)")
+        axes[3 * b + 1, 0].set_ylabel("Mean height above\nground (km)")
+        axes[3 * b + 2, 0].set_ylabel("Share in the same\n108 km block (%)")
+        axes[3 * b + 2, 0].set_yticks(np.arange(0, 101, 20))
+        for c in range(per_block):
+            axes[3 * b + 2, c].set_xlabel("Time back (h)")
+            for q in (0, 1):
+                axes[3 * b + q, c].tick_params(labelbottom=False)
+            if c:
+                for q in range(3):
+                    axes[3 * b + q, c].tick_params(labelleft=False)
+    for k in range(len(cities), nblock * per_block):  # no city: an empty panel
+        for q in range(3):
+            axes[3 * (k // per_block) + q, k % per_block].set_visible(False)
+    handles = [Line2D([], [], color="k", lw=1.0, label="REWIND")]
     handles += [
         Line2D(
-            [], [], color=RUNS[run][3], ls=RUNS[run][4], lw=1.5, label=f"HYSPLIT, {RUNS[run][0]}"
+            [], [], color=RUNS[run][3], ls=RUNS[run][4], lw=1.0, label=f"HYSPLIT, {RUNS[run][0]}"
         )
         for run in runs
     ]
-    fig.legend(handles=handles, loc="outside lower center", ncol=4, fontsize=9, frameon=False)
-    fig.suptitle(
-        f"REWIND and HYSPLIT on the same WRF met, back from {end:%Y-%m-%d %H:%M} UTC", fontsize=11
-    )
-    path = os.path.join(OUT, f"{prefix}_numbers.png")
-    fig.savefig(path)
-    plt.close(fig)
+    key = fig.add_subplot(spec[nrow, :])
+    key.axis("off")
+    key.legend(handles=handles, loc="center", ncol=len(handles), columnspacing=1.5)
+    path = fs.save(fig, os.path.join(OUT, f"{prefix}_numbers.png"))
     print(f"wrote {path}")
 
 

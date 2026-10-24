@@ -1,0 +1,33 @@
+{
+ "device": "cpu:0",
+ "platform": "cpu",
+ "grid": [
+  169,
+  113,
+  48
+ ],
+ "hours": 12,
+ "rows": [
+  {
+   "receptors": 1,
+   "seconds_per_step": 0.2084407296667147,
+   "seconds_total": 34.39609599500545,
+   "substeps_median": 1.0,
+   "peak_gb": 0.0
+  },
+  {
+   "receptors": 8,
+   "seconds_per_step": 0.8901976150858294,
+   "seconds_total": 122.90315877899411,
+   "substeps_median": 1.0,
+   "peak_gb": 0.0
+  },
+  {
+   "receptors": 32,
+   "seconds_per_step": 3.36436734766418,
+   "seconds_total": 464.24481375399046,
+   "substeps_median": 1.0,
+   "peak_gb": 0.0
+  }
+ ]
+}
