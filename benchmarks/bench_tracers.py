@@ -1,8 +1,8 @@
 """How long a backward run takes as the number of receptors grows.
 
-Runs ``rewind.backtrack`` on the China 36 km WRF records (169 x 113 x 35) for ``--hours``
-hours back with 1, 8, 32, ... receptors, all surface boxes observed at the end of the met, and
-reports the seconds per 300 s step. The time of a met record is taken from the log line
+Runs ``rewind.backtrack`` on the China 36 km WRF records (169 x 113 x 48; the history files
+``wrfout_d01_YYYY-MM-DD_00:00:00`` of ``/mnt/x/china_new``) for ``--hours`` hours back
+with 1, 8, 32, ... receptors, all surface boxes observed at the end of the met, and reports the seconds per 300 s step. The time of a met record is taken from the log line
 ``backtrack`` writes per record, and the median over the records is used, so that the records
 in which a new step function is compiled do not count.
 
@@ -29,7 +29,7 @@ DX, DT, STEPS_PER_RECORD, TOPK = 36000.0, 300.0, 6, 6
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--wrf-dir", default="/mnt/x/WRF_36km_China_20180220-20180430/18_0220-0430")
+    ap.add_argument("--wrf-dir", default="/mnt/x/china_new")
     ap.add_argument("--end", default="2018-03-03T00:00")
     ap.add_argument("--hours", type=int, default=12)
     ap.add_argument("--receptors", type=int, nargs="+", default=[1, 8, 32, 64, 96])

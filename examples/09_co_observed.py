@@ -11,8 +11,12 @@ report, from nothing but REWIND's backward runs and data that do not depend on t
 * the emission is the inventory (China: monthly MEIC inside China, REAS outside; US: NEI 2018)
   times a fixed hour-of-day profile, plus the daily QFED fires with the WRAP hour-of-day
   profile;
-* the CO field and the boundary CO are a GEOS-Chem monthly mean (US: of the nearest month in
-  the folder when the month itself is not there). They stand for the CO the
+* the CO field and the boundary CO are a GEOS-Chem monthly mean on the 48 layers of the met (China:
+  ``runs/r3_inputs/boundary_monthly_l48``, the raw GEOS-Chem CO of ``/mnt/n/input/boundary/monthly``
+  put on the 48 layers by ``input_template/boundary/to_met_levels.py`` (the template's own
+  ``monthly*_l48`` CO is scaled to the CAQRA surface, 900 instead of 229 ppb at Beijing, and
+  would count the local emission twice); US: ``boundary/us36/monthly_sonde_lat_l48``; the
+  nearest month in the folder when the month itself is not there). They stand for the CO the
   air already carried before the period the footprint covers. Nothing is fitted.
 
 One backward run covers one UTC day: every city is observed at each of ``--obs-hours`` (hourly
@@ -33,17 +37,27 @@ US: the EPA AQS hourly CO (``hourly_42101_2018.zip`` and the monitor list ``aqs_
 of https://aqs.epa.gov/aqsweb/airdata/, in ``--obs-dir``). Monitors of micro or middle scale
 (near roads and other hot spots) are left out; a site with several monitors gets their mean,
 negative values are dropped, and the cell value is the mean over the sites in the cell. The
-US met is WRF's own half-hourly history files (snapshots, not half-hour means).
+met of both cases is WRF's own half-hourly history files (snapshots, not half-hour means;
+``/mnt/x/china_new``, ``/mnt/x/us_new``: ``wrfout_d01_YYYY-MM-DD_00:00:00``, 48 layers).
 
 Run: python examples/09_co_observed.py --cache runs/co_observed     # runs, then the figures
      python examples/09_co_observed.py --cache runs/co_observed --plot-only
      python examples/09_co_observed.py --case us --cache runs/co_us --prefix co_us
+     python examples/09_co_observed.py --cache runs/co_observed --hour-sets "6 12 18 24" "3 9 15 21"
 Each day is written to ``--cache`` as it finishes, so the script can be stopped and continued.
+
+``--hour-sets`` gives several ``--obs-hours`` sets at once, and one file per set is written with
+the name and the content a run of that set alone would have written. The sets of a day are run
+one after the other (the met records, kept in memory with ``--record-cache``, and the compiled
+functions are shared), or with ``--union`` in one backward run with one tracer per city and
+distinct hour. A day for which only some sets are missing is run for those. The results of a
+day are worked out and written while the next one runs.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import datetime as dt
 import glob
@@ -61,7 +75,6 @@ import rewind
 from rewind import wrf
 
 TEMPLATE = os.environ.get("REAM_INPUT_ROOT", "/mnt/l/chem_solver/input_template")
-DATA_ROOT = os.environ.get("REAM_DATA_ROOT", "/mnt/n")
 STEPS_PER_HOUR = int(3600 / DT)
 
 # name, latitude, longitude
@@ -99,6 +112,7 @@ CITIES = [
 # Hour-of-day factors, local hours 00..23, rescaled to mean 1 where used. Anthropogenic: the
 # CO cycle of the MEIC hourly inventory (the profile of the CO inversion). Fire: WRAP, the
 # one GEOS-Chem applies to QFED.
+OBS_HOURS = (3, 6, 9, 12, 15, 18, 21, 24)
 ANTHRO_DIURNAL = (
     0.5628, 0.5135, 0.4933, 0.4787, 0.5024, 0.5865, 0.7509, 0.9838,
     1.1209, 1.1871, 1.2679, 1.3534, 1.3872, 1.4464, 1.4742, 1.5010,
@@ -206,16 +220,27 @@ def background_field(folder, month):
         return np.transpose(np.asarray(f["CO"], np.float64), (2, 1, 0))
 
 
-def run_day(day, sites, a, grid, emission, city):
-    """One backward run: every site at every observed hour of the UTC day ``day``."""
+def hour_tag(hours):
+    """The part of a cache file name that says which hours it holds: ``06-12-18-24``."""
+    return "-".join(f"{h:02d}" for h in hours)
+
+
+def backward_day(day, sites, a, grid, city, hour_sets):
+    """One backward run: every site at every hour of the sets ``hour_sets`` (a list of lists)
+    of the UTC day ``day``, one tracer per site and distinct hour. Returns the
+    :class:`rewind.Backtrack`, the records, the start, and the receptor of every
+    ``(site, hour)``.
+    """
     start = dt.datetime.combine(day, dt.time()) - dt.timedelta(hours=a.hours_back)
     nrec = int((a.hours_back + 24) * 3600 / (STEPS_PER_RECORD * DT))
     records = wrf.WRFRecords(a.wrf_dir, start, nrec)
     if a.city_kz > 0:
         records = CityKz(records, city, a.city_kz, a.kz_min, a.city_kz_layers)
-    receptors, ends = [], []
+    hours = list(dict.fromkeys(h for hs in hour_sets for h in hs))  # in order of first use
+    receptors, which = [], {}
     for name, i, j in sites:
-        for hour in a.obs_hours:
+        for hour in hours:
+            which[name, hour] = len(receptors)
             receptors.append(
                 rewind.Receptor(
                     i,
@@ -226,7 +251,6 @@ def run_day(day, sites, a, grid, emission, city):
                     width=a.width,
                 )
             )
-            ends.append(dt.datetime.combine(day, dt.time()) + dt.timedelta(hours=hour))
     t0 = time.perf_counter()
     res = rewind.backtrack(
         receptors,
@@ -237,23 +261,44 @@ def run_day(day, sites, a, grid, emission, city):
         topk=TOPK,
         output_every=STEPS_PER_HOUR,
     )
-    elapsed = time.perf_counter() - t0
+    return res, records, start, which, time.perf_counter() - t0
+
+
+def result_of_set(day, sites, a, emission, run, hours):
+    """What a backward run of only the hours ``hours`` would have written for ``day``, from a
+    run that had those and others (``run`` is what :func:`backward_day` returned).
+    """
+    res, records, start, which, elapsed = run
+    # this set's receptors: the sites in turn, each at the hours of the set in their order
+    pick = np.array([which[name, hour] for name, _, _ in sites for hour in hours])
+    nr = len(pick)
+    whole = np.array_equal(pick, np.arange(res.footprint.shape[-1]))  # the run is this set alone
+
+    def mine(a):
+        """The receptors of this set, the last axis of ``a``; ``a`` itself when it is all."""
+        return a if whole else a[..., pick]
+
+    ends = [
+        dt.datetime.combine(day, dt.time()) + dt.timedelta(hours=hour)
+        for _ in sites
+        for hour in hours
+    ]
 
     # footprint[o] belongs to the hour that starts at step[o]
-    nout, nr = res.footprint.shape[0], len(receptors)
+    nout = res.footprint.shape[0]
     anthro, fire = np.zeros((nout, nr)), np.zeros((nout, nr))
     for o in range(1, nout):
         e_anthro, e_fire = emission(start + dt.timedelta(seconds=float(res.step[o]) * DT))
-        foot = res.footprint[o].astype(np.float64)
+        foot = mine(res.footprint[o]).astype(np.float64)
         anthro[o] = np.tensordot(e_anthro, foot, axes=([0, 1], [0, 1]))
         fire[o] = np.tensordot(e_fire, foot, axes=([0, 1], [0, 1]))
 
     # what the air carried at the start of the met: the CO field under the influence left
     # inside (its map and its profile taken separately), and boundary CO for the rest
     field = background_field(a.background, start.month)
-    column = res.column[-1].astype(np.float64)  # (nx, ny, nr)
-    profile = res.profile[-1].astype(np.float64)  # (nz, nr)
-    inside = res.inside[-1].astype(np.float64)
+    column = mine(res.column[-1]).astype(np.float64)  # (nx, ny, nr)
+    profile = mine(res.profile[-1]).astype(np.float64)  # (nz, nr)
+    inside = mine(res.inside[-1]).astype(np.float64)
     by_layer = np.einsum("xyr,xyk->kr", column, field)  # each layer's CO under the map
     carried_inside = (by_layer * profile).sum(0) / np.maximum(inside, 1e-30)
     dp = np.asarray(records[0].advection.dp, np.float64)
@@ -264,17 +309,17 @@ def run_day(day, sites, a, grid, emission, city):
     outside = 1.0 - inside
     return {
         "end": np.array([str(t) for t in ends]),
-        "site": np.repeat(np.arange(len(sites)), len(a.obs_hours)),
+        "site": np.repeat(np.arange(len(sites)), len(hours)),
         "anthro": anthro.sum(0),
         "fire": fire.sum(0),
         "anthro_by_hour": anthro.astype(np.float32),  # (nout, nr), by saved time
-        "hours_back": res.hours_back.astype(np.float32),
+        "hours_back": mine(res.hours_back).astype(np.float32),
         "carried_inside": carried_inside,
         "carried_outside": outside * boundary_co,
         "inside": inside,
         "boundary_co": boundary_co,
-        "footprint": res.total_footprint.astype(np.float32),
-        "lowest": float(res.column.min()),
+        "footprint": mine(res.total_footprint).astype(np.float32),
+        "lowest": float(mine(res.column).min()),
         "platform": jax.default_backend(),
         "seconds": elapsed,
     }
@@ -438,14 +483,26 @@ def statistics(model, obs):
 
 
 ANTHRO = os.path.join(TEMPLATE, "emissions", "anthro")
+# The two China files of the first two rounds were removed from input_template on 2026-10-16; they
+# were rebuilt into runs/r3_inputs (MEIC inside China + REAS outside: CO from /mnt/n/input/MEIC_2017_REAS_MM.h5
+# field 1; the REAS 2015 NOx of the city cells from make_reas_co_nox.py) and are used when the template
+# has no file of the name.
+REBUILT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runs", "r3_inputs")
+
+
+def _china_file(name):
+    path = os.path.join(ANTHRO, name)
+    return path if os.path.exists(path.format(month=3)) else os.path.join(REBUILT, name)
+
+
 CASES = {
     "china": dict(
-        wrf_dir="/mnt/x/WRF_36km_China_20180220-20180430/18_0220-0430",
+        wrf_dir="/mnt/x/china_new",
         obs_dir="/mnt/k/observation/CNEMC_spring",
-        emission=os.path.join(ANTHRO, "MEIC_2017_REAS_lambert_COonly_{month:02d}.h5"),
+        emission=_china_file("MEIC_2017_REAS_lambert_COonly_{month:02d}.h5"),
         fire=os.path.join(TEMPLATE, "emissions", "fire", "QFED_{year}_{month:02d}.h5"),
-        background=os.path.join(DATA_ROOT, "input", "boundary", "monthly"),
-        city_nox=os.path.join(ANTHRO, "MEIC_2017_species_REAS_2015_CO_NOx_{month:02d}.h5"),
+        background=os.path.join(REBUILT, "boundary_monthly_l48"),
+        city_nox=_china_file("MEIC_2017_species_REAS_2015_CO_NOx_{month:02d}.h5"),
     ),
     "us": dict(
         wrf_dir="/mnt/x/us_new",
@@ -511,7 +568,7 @@ def arguments(description):
         "--obs-hours",
         type=int,
         nargs="+",
-        default=[3, 6, 9, 12, 15, 18, 21, 24],
+        default=list(OBS_HOURS),
         help="UTC hours at which the observed hourly means end",
     )
     ap.add_argument("--hours-back", type=int, default=72, help="before the start of each day")
@@ -522,13 +579,54 @@ def arguments(description):
     ap.add_argument("--reverse", action="store_true", help="run the days from the last one")
     ap.add_argument("--prefix", default="co_observed", help="start of the table and figure names")
     ap.add_argument("--plot-only", action="store_true", help="no runs: use the days in --cache")
+    ap.add_argument("--out-dir", default=OUT, help="where the figures are written")
+    ap.add_argument(
+        "--record-cache",
+        type=int,
+        help="met records kept in memory between the days (22 MB each on China at 48 layers; the "
+        "days overlap by --hours-back hours). Default: the 2 * (hours_back + 48) that one day "
+        "reads and the next re-reads; 0 = none",
+    )
     return ap
 
 
+def keep_records(a):
+    """Share the met records read by one day with the next day's run (``--record-cache``)."""
+    n = 2 * (a.hours_back + 48) if a.record_cache is None else a.record_cache
+    wrf.record_cache_size(n)
+
+
 def main():
-    a = arguments(__doc__.split("\n")[0]).parse_args()
+    ap = arguments(__doc__.split("\n")[0])
+    ap.add_argument(
+        "--hour-sets",
+        nargs="+",
+        metavar="'H H ...'",
+        help="several --obs-hours in one go, each set in quotes: --hour-sets '6 12 18 24' "
+        "'3 9 15 21'. Each day is run for the sets one after the other (the met records, the "
+        "compiled functions and the process are shared), and one file per set is written, with "
+        "the name and content a run with --obs-hours of that set alone would have written. "
+        "Instead of --obs-hours",
+    )
+    ap.add_argument(
+        "--union",
+        action="store_true",
+        help="with --hour-sets: one backward run for all the sets of a day (one tracer per city "
+        "and distinct hour; e.g. 12 cities x 8 hours = 96 tracers at once, which takes more "
+        "device memory than the sets one after the other and, by the benchmarks, not less time)",
+    )
+    a = ap.parse_args()
+    if a.hour_sets:
+        if a.obs_hours != list(OBS_HOURS):
+            ap.error("give --obs-hours or --hour-sets, not both")
+        a.hour_sets = [[int(h) for h in one.split()] for one in a.hour_sets]
+    else:
+        a.hour_sets = [a.obs_hours]
+    for hours in a.hour_sets:
+        if not hours or len(set(hours)) != len(hours) or not all(1 <= h <= 24 for h in hours):
+            ap.error(f"hours of a set must be distinct and from 1 to 24, got {hours}")
     os.makedirs(a.cache, exist_ok=True)
-    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(a.out_dir, exist_ok=True)
 
     first, last = (dt.date.fromisoformat(d) for d in (a.start, a.end))
     days = [first + dt.timedelta(days=n) for n in range((last - first).days + 1)]
@@ -549,18 +647,43 @@ def main():
             print(
                 f"{city.sum()} city cells; of the sites: {[bool(city[i, j]) for _, i, j in sites]}"
             )
-        tag = "-".join(f"{h:02d}" for h in a.obs_hours)
+        keep_records(a)
+        # The results of a day are worked out and written by a second thread while the next
+        # day is already running; at most one is outstanding.
+        writer = concurrent.futures.ThreadPoolExecutor(1)
+        outstanding = None
+
+        def write_day(day, run, todo):
+            for hours, path in todo:
+                out = result_of_set(day, sites, a, emission, run, hours)
+                tmp = f"{path}.part"  # a stopped run leaves no half-written day
+                with open(tmp, "wb") as f:
+                    np.savez_compressed(f, names=np.array([s[0] for s in sites]), **out)
+                os.replace(tmp, path)
+                print(
+                    f"{day}  {len(out['end'])} observations in {out['seconds']:.0f} s "
+                    f"(hours {hour_tag(hours)}), lowest influence {out['lowest']:.1e}",
+                    flush=True,
+                )
+
         for day in days[:: a.stride][:: -1 if a.reverse else 1]:
-            path = os.path.join(a.cache, f"{day:%Y%m%d}_{tag}.npz")
-            if os.path.exists(path):
+            # the hour sets of the day that are not on disk yet
+            todo = [
+                (hours, os.path.join(a.cache, f"{day:%Y%m%d}_{hour_tag(hours)}.npz"))
+                for hours in a.hour_sets
+            ]
+            todo = [(hours, path) for hours, path in todo if not os.path.exists(path)]
+            if not todo:
                 continue
-            out = run_day(day, sites, a, grid, emission, city)
-            np.savez_compressed(path, names=np.array([s[0] for s in sites]), **out)
-            print(
-                f"{day}  {len(out['end'])} observations in {out['seconds']:.0f} s, "
-                f"lowest influence {out['lowest']:.1e}",
-                flush=True,
-            )
+            groups = [todo] if a.union else [[one] for one in todo]
+            for group in groups:
+                run = backward_day(day, sites, a, grid, city, [hours for hours, _ in group])
+                if outstanding is not None:
+                    outstanding.result()
+                outstanding = writer.submit(write_day, day, run, group)
+        if outstanding is not None:
+            outstanding.result()
+        writer.shutdown()
 
     # --- model against observation -------------------------------------------------------
     rows = []
@@ -638,64 +761,76 @@ def main():
     _plot(a, sites, site, when, o, model, c_in + c_out, local)
 
 
-def _plot(a, sites, site, when, o, model, carried, local):
-    import matplotlib
+def city_colour(name):
+    """The colour of a city in every paper figure (``figstyle.CITY_COLOURS``)."""
+    import figstyle as fs
 
-    matplotlib.use("Agg")
+    return fs.CITY_COLOURS.get(name, fs.GREY)
+
+
+def _plot(a, sites, site, when, o, model, carried, local):
+    import figstyle as fs
     import matplotlib.dates as mdates
-    import matplotlib.pyplot as plt
 
     ncol = 3
     nrow = -(-len(sites) // ncol)
-    fig, axes = plt.subplots(nrow, ncol, figsize=(16, 2.6 * nrow), dpi=130, squeeze=False)
+    fig = fs.figure(width=fs.FULL, height=(30 * nrow + 22) * fs.MM)
+    axes = fig.subplots(nrow, ncol, sharex=True, squeeze=False)
     for k, (name, *_cell) in enumerate(sites):
         ax = axes[k // ncol][k % ncol]
         p = site == k
-        ax.plot(when[p], o[p], color="k", lw=1.0, label="observed")
-        ax.plot(when[p], model[p], color="#D55E00", lw=1.0, label="REWIND x inventory")
-        ax.plot(when[p], carried[p], color="0.6", lw=0.8, label="carried in")
-        st = statistics(model[p], o[p])
-        ax.set_title(f"{name}: r = {st['r']:.2f}, bias {st['bias']:+.0f} ppb", fontsize=10)
+        ax.plot(when[p], o[p], color=fs.OBSERVED, lw=0.7, label="observed")
+        ax.plot(when[p], model[p], color=fs.MODEL, lw=0.7, label="REWIND \u00d7 inventory")
+        ax.plot(when[p], carried[p], color=fs.GREY, lw=0.6, label="carried in")
+        fs.panel_label(ax, k, name)
+        ax.xaxis.set_major_locator(mdates.DayLocator(bymonthday=(1, 8, 15, 22)))
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d"))
-        ax.set_ylabel("CO (ppb)")
         ax.set_ylim(bottom=0)
-    axes[0][0].legend(fontsize=8)
+        if k % ncol == 0:
+            ax.set_ylabel("CO (ppb)")
     for k in range(len(sites), nrow * ncol):
         axes[k // ncol][k % ncol].axis("off")
-    fig.tight_layout()
-    path = os.path.join(OUT, f"{a.prefix}_series.png")
-    fig.savefig(path)
-    plt.close(fig)
+    for col in range(ncol):  # date labels under the lowest panel of each column
+        used = [r for r in range(nrow) if r * ncol + col < len(sites)]
+        if used:
+            axes[used[-1]][col].tick_params(labelbottom=True)
+    if (when.max() - when.min()).days > 45:  # eight ticks over a panel: labels turned upright
+        for ax in axes.ravel():
+            ax.tick_params(axis="x", labelrotation=90)
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside upper center", ncol=3)
+    path = fs.save(fig, os.path.join(a.out_dir, f"{a.prefix}_series.png"))
     print(f"\nwrote {path}")
 
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5), dpi=130)
+    fig = fs.figure(width=fs.FULL, height=78 * fs.MM)
+    ax, bx = fig.subplots(1, 2)
     ok = np.isfinite(o)
     top = np.nanpercentile(np.concatenate([o[ok], model[ok]]), 99.5)
-    axes[0].scatter(o[ok], model[ok], s=4, c="#0072B2", alpha=0.35, lw=0)
-    axes[0].plot([0, top], [0, top], color="k", lw=0.8)
-    axes[0].set_xlim(0, top)
-    axes[0].set_ylim(0, top)
-    st = statistics(model, o)
-    axes[0].set_title(f"every observation: n = {st['n']}, r = {st['r']:.2f}", fontsize=10)
-    axes[0].set_xlabel("observed CO (ppb)")
-    axes[0].set_ylabel("REWIND x inventory + carried in (ppb)")
+    ax.scatter(o[ok], model[ok], s=2, c=fs.MODEL, alpha=0.25, lw=0, rasterized=True)
+    ax.plot([0, top], [0, top], color="k", lw=0.5)
+    ax.set_xlim(0, top)
+    ax.set_ylim(0, top)
+    ax.set_aspect("equal")
+    ax.set_xlabel("observed CO (ppb)")
+    ax.set_ylabel("REWIND \u00d7 inventory + carried in (ppb)")
+    fs.panel_label(ax, 0, "every observation")
     hours = np.unique(local)
-    axes[1].plot(hours, [np.nanmean(o[local == h]) for h in hours], "k-o", label="observed")
-    axes[1].plot(
+    bx.plot(hours, [np.nanmean(o[local == h]) for h in hours], "-o", color=fs.OBSERVED, ms=2.5,
+            label="observed")  # fmt: skip
+    bx.plot(
         hours,
         [np.mean(model[(local == h) & ok]) for h in hours],
         "-o",
-        color="#D55E00",
-        label="REWIND x inventory",
+        color=fs.MODEL,
+        ms=2.5,
+        label="REWIND \u00d7 inventory",
     )
-    axes[1].set_xlabel(f"hour of the day, {a.local_name} (end of the hourly mean)")
-    axes[1].set_ylabel("CO (ppb), mean of all cities and days")
-    axes[1].set_ylim(bottom=0)
-    axes[1].legend()
-    fig.tight_layout()
-    path = os.path.join(OUT, f"{a.prefix}_scatter.png")
-    fig.savefig(path)
-    plt.close(fig)
+    bx.set_xlabel(f"hour ending, {a.local_name} (h)")
+    bx.set_ylabel("CO (ppb), mean of all cities and days")
+    bx.set_ylim(bottom=0)
+    bx.legend(loc="lower right")
+    fs.panel_label(bx, 1, "mean daily cycle")
+    path = fs.save(fig, os.path.join(a.out_dir, f"{a.prefix}_scatter.png"))
     print(f"wrote {path}")
 
 

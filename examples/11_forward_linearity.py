@@ -351,6 +351,7 @@ def main():
     grid = emission = city = None
     if not a.plot_only:
         grid = wrf.WRFRecords(a.wrf_dir, dt.datetime.combine(first, dt.time()), 1).grid(DX)
+        back.keep_records(a)
         emission = back.Emission(a.emission, a.fire, lon, a.anthro_diurnal)
         city = back.city_cells(a.city_nox, first.month, 1.0e10) if a.city_kz > 0 else None
 

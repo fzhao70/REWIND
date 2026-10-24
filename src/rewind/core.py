@@ -41,6 +41,7 @@ released there and the run goes down to boundary 0.
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import jax
@@ -321,13 +322,137 @@ def _checked(receptors, grid, topk, nsteps, periodic_x):
     return tuple(out)
 
 
-def _courant(adv, dt, dx):
-    """Largest Courant numbers of one record in x, y and z at the step ``dt``."""
+def _courant_device(adv, dt, dx):
+    """Largest Courant numbers of one record in x, y and z at the step ``dt``, as device
+    scalars: nothing waits for them.
+    """
     ms = adv.xmsf[..., None]
     cx = jnp.max(jnp.abs(adv.ub[1:]) * ms) * dt / dx
     cy = jnp.max(jnp.abs(adv.vb[:, 1:]) * ms) * dt / dx
     cz = jnp.max(jnp.abs(adv.wb) / (adv.dp / adv.psb[..., None])) * dt
+    return cx, cy, cz
+
+
+def _courant(adv, dt, dx):
+    """Largest Courant numbers of one record in x, y and z at the step ``dt``, as floats
+    (this waits for everything the device has been given so far).
+    """
+    cx, cy, cz = _courant_device(adv, dt, dx)
     return float(cx), float(cy), float(cz)
+
+
+_KERNELS = {}  # compiled functions of backtrack, shared by its calls with the same setup
+
+
+def _kernels(grid, topk, nlev, diffusion, periodic_x, nr):
+    """The jitted functions of :func:`backtrack` for one grid, number of tracers and options.
+
+    They are made once per process: ``jax.jit`` keys its cache on the function object, so
+    functions made inside :func:`backtrack` would be traced and compiled again by every call
+    (every day of a multi-day run).
+    """
+    key = (grid, topk, nlev, bool(diffusion), bool(periodic_x), nr)
+    if key in _KERNELS:
+        return _KERNELS[key]
+    nx, ny, nz = grid.shape
+    # passed on only when asked for, so that a MINT without the option still serves a
+    # regional domain
+    ring = {"periodic_x": True} if periodic_x else {}
+    zero = mint.constant_boundary(grid, nr, 0.0, topk=topk, **ring)
+
+    def cell_area(xmsf):
+        return (grid.dx / xmsf) ** 2
+
+    @jax.jit
+    def reverse(adv, dpdt, dt_sub):
+        """The record's winds reversed and made consistent, on the air mass at the end of a
+        forward sub-step, with the reversed tendency: the backward sub-step ends on ``dp``.
+        """
+        rev = mint.AdvectionMet(
+            ub=-adv.ub,
+            vb=-adv.vb,
+            wb=jnp.zeros_like(adv.dp),
+            dp=adv.dp + dt_sub * dpdt,
+            psb=adv.psb,
+            xmsf=adv.xmsf,
+        )
+        return mint.adjust_winds(rev, grid, -dpdt, **ring)
+
+    steppers = {}
+
+    def stepper(nsub, nv):
+        if (nsub, nv) not in steppers:
+
+            def step(g, foot, back, dif, dp, per_flux, m_ref, dt_sub):
+                # An emission enters at the end of a forward step, so it is seen by the
+                # influence as it stands before that step is undone.
+                foot = foot + jnp.sum(g[:, :, nz - nlev :, :] * per_flux[..., None], axis=2)
+                area = cell_area(back.xmsf)[..., None]
+                per_mass = (m_ref / (back.dp * area))[..., None]
+                mass = (dp * area / m_ref)[..., None]
+                met_b = mint.TransportMet(advection=back, diffusion=dif)
+                for _ in range(nsub):
+                    a, _ = mint.mint(
+                        g * per_mass,
+                        met_b,
+                        grid,
+                        dt_sub,
+                        topk=topk,
+                        nsub_vertical=nv,
+                        idifu=diffusion,
+                        boundary=zero,
+                        **ring,
+                    )
+                    g = a * mass
+                return g, foot
+
+            steppers[nsub, nv] = jax.jit(step)
+        return steppers[nsub, nv]
+
+    ii = jnp.arange(nx, dtype=jnp.float64)[:, None, None]
+    jj = jnp.arange(ny, dtype=jnp.float64)[None, :, None]
+
+    @jax.jit
+    def summary(g, dzq):
+        height = jnp.flip(jnp.cumsum(jnp.flip(dzq, 2), 2), 2) - 0.5 * dzq
+        column = g.sum(axis=2)
+        total = column.sum(axis=(0, 1))
+        safe = jnp.where(total > 0, total, 1.0)
+        if periodic_x:
+            ang = 2.0 * jnp.pi * (ii + 0.5) / nx
+            s, c = (column * jnp.sin(ang)).sum((0, 1)), (column * jnp.cos(ang)).sum((0, 1))
+            ci = (jnp.arctan2(s, c) * nx / (2.0 * jnp.pi) - 0.5) % nx
+        else:
+            ci = (column * ii).sum((0, 1)) / safe
+        cj = (column * jj).sum((0, 1)) / safe
+        ch = (g * height[..., None]).sum((0, 1, 2)) / safe
+        profile = g.sum(axis=(0, 1))
+        some = profile > 0
+
+        def per_layer(a):
+            weighted = (g * a[..., None]).sum((0, 1)) / jnp.where(some, profile, 1.0)
+            return jnp.where(some, weighted, a.mean((0, 1))[:, None])
+
+        heights = per_layer(height), per_layer(dzq)
+        return column, g[:, :, nz - 1, :], profile, total, ci, cj, ch, heights
+
+    kernels = SimpleNamespace(
+        ring=ring, cell_area=cell_area, reverse=reverse, stepper=stepper, summary=summary
+    )
+    _KERNELS[key] = kernels
+    return kernels
+
+
+def _to_host_later(x):
+    """``x`` unchanged, with its copy to the host already started (the device goes on
+    meanwhile). Converting on the device to float32 would flush the values below 1e-38 to
+    zero on some backends, so the conversion is left to numpy on the host.
+    """
+    try:
+        x.copy_to_host_async()
+    except AttributeError:  # an old jax: the copy is made when it is asked for
+        pass
+    return x
 
 
 def backtrack(
@@ -455,89 +580,11 @@ def backtrack(
         for back in range(rec.average_steps):
             releases.setdefault(rec.step - back, []).append((t, rec, 1.0 / rec.average_steps))
 
-    # passed on only when asked for, so that a MINT without the option still serves a
-    # regional domain
-    ring = {"periodic_x": True} if periodic_x else {}
-    zero = mint.constant_boundary(grid, nr, 0.0, topk=topk, **ring)
+    kern = _kernels(grid, topk, nlev, diffusion, periodic_x, nr)
+    cell_area, reverse, stepper, summary = kern.cell_area, kern.reverse, kern.stepper, kern.summary
 
     def f64(tree):
         return jax.tree.map(lambda a: jnp.asarray(a, jnp.float64), tree)
-
-    def cell_area(xmsf):
-        return (grid.dx / xmsf) ** 2
-
-    @jax.jit
-    def reverse(adv, dpdt, dt_sub):
-        """The record's winds reversed and made consistent, on the air mass at the end of a
-        forward sub-step, with the reversed tendency: the backward sub-step ends on ``dp``.
-        """
-        rev = mint.AdvectionMet(
-            ub=-adv.ub,
-            vb=-adv.vb,
-            wb=jnp.zeros_like(adv.dp),
-            dp=adv.dp + dt_sub * dpdt,
-            psb=adv.psb,
-            xmsf=adv.xmsf,
-        )
-        return mint.adjust_winds(rev, grid, -dpdt, **ring)
-
-    steppers = {}
-
-    def stepper(nsub, nv):
-        if (nsub, nv) not in steppers:
-
-            def step(g, foot, back, dif, dp, per_flux, m_ref, dt_sub):
-                # An emission enters at the end of a forward step, so it is seen by the
-                # influence as it stands before that step is undone.
-                foot = foot + jnp.sum(g[:, :, nz - nlev :, :] * per_flux[..., None], axis=2)
-                area = cell_area(back.xmsf)[..., None]
-                per_mass = (m_ref / (back.dp * area))[..., None]
-                mass = (dp * area / m_ref)[..., None]
-                met_b = mint.TransportMet(advection=back, diffusion=dif)
-                for _ in range(nsub):
-                    a, _ = mint.mint(
-                        g * per_mass,
-                        met_b,
-                        grid,
-                        dt_sub,
-                        topk=topk,
-                        nsub_vertical=nv,
-                        idifu=diffusion,
-                        boundary=zero,
-                        **ring,
-                    )
-                    g = a * mass
-                return g, foot
-
-            steppers[nsub, nv] = jax.jit(step)
-        return steppers[nsub, nv]
-
-    ii = jnp.arange(nx, dtype=jnp.float64)[:, None, None]
-    jj = jnp.arange(ny, dtype=jnp.float64)[None, :, None]
-
-    @jax.jit
-    def summary(g, dzq):
-        height = jnp.flip(jnp.cumsum(jnp.flip(dzq, 2), 2), 2) - 0.5 * dzq
-        column = g.sum(axis=2)
-        total = column.sum(axis=(0, 1))
-        safe = jnp.where(total > 0, total, 1.0)
-        if periodic_x:
-            ang = 2.0 * jnp.pi * (ii + 0.5) / nx
-            s, c = (column * jnp.sin(ang)).sum((0, 1)), (column * jnp.cos(ang)).sum((0, 1))
-            ci = (jnp.arctan2(s, c) * nx / (2.0 * jnp.pi) - 0.5) % nx
-        else:
-            ci = (column * ii).sum((0, 1)) / safe
-        cj = (column * jj).sum((0, 1)) / safe
-        ch = (g * height[..., None]).sum((0, 1, 2)) / safe
-        profile = g.sum(axis=(0, 1))
-        some = profile > 0
-
-        def per_layer(a):
-            weighted = (g * a[..., None]).sum((0, 1)) / jnp.where(some, profile, 1.0)
-            return jnp.where(some, weighted, a.mean((0, 1))[:, None])
-
-        heights = per_layer(height), per_layer(dzq)
-        return column, g[:, :, nz - 1, :], profile, total, ci, cj, ch, heights
 
     g = jnp.zeros((nx, ny, nz, nr), jnp.float64)
     foot = jnp.zeros((nx, ny, nr), jnp.float64)
@@ -549,7 +596,18 @@ def backtrack(
     entered = False
     m_ref = None
 
-    def load(r):
+    # The device is never waited for inside the loop, except for numbers that it computed long
+    # before the work now queued behind them:
+    # * the Courant numbers of a record are computed one record ahead (``prepare``, dispatched
+    #   before the steps of the record before it), so reading them for the sub-steps does not
+    #   wait for those steps;
+    # * a saved time stays on the device (its copy to the host started) and is turned into
+    #   numpy arrays two saved times later (at once with ``keep_field``: a 3-D field each).
+    prepared = {}
+    unsaved = []  # (arrays on the device, mask) of the times saved and not yet on the host
+    lag = 0 if keep_field else 2
+
+    def prepare(r):
         rec = records[r]
         adv = f64(rec.advection._replace(wb=jnp.zeros(grid.shape)))
         dif = f64(rec.diffusion)
@@ -558,7 +616,11 @@ def backtrack(
         else:
             dpdt = (adv.dp - jnp.asarray(records[r - 1].advection.dp, jnp.float64)) / record_seconds
         back = reverse(adv, dpdt, dt)
-        cx, cy, cz = _courant(back, dt, grid.dx)
+        return adv, dif, dpdt, back, _courant_device(back, dt, grid.dx)
+
+    def load(r, ready):
+        adv, dif, dpdt, back, courant_device = ready
+        cx, cy, cz = (float(c) for c in courant_device)
         nsub = max(1, math.ceil(max(cx, cy) / courant_limit))
         nv = max(1, math.ceil(max(1, math.ceil(cz / courant_limit)) / nsub))
         if nsub > 1:
@@ -574,11 +636,30 @@ def backtrack(
             )
         return adv, dif, back, per_flux, nsub, nv, max(cx, cy, cz)
 
+    def to_host(entry):
+        """Numpy arrays of one saved time (waits for that time only)."""
+        arrays, out = entry
+        for name in ("column", "surface", "profile", "layer_height", "layer_thickness"):
+            saved[name].append(np.asarray(arrays[name], np.float32))
+        saved["inside"].append(np.asarray(arrays["inside"]))
+        for name in ("centre_i", "centre_j", "centre_height"):
+            saved[name].append(np.where(out, np.asarray(arrays[name]), np.nan))
+        saved["footprint"].append(np.asarray(arrays["footprint"], np.float32))
+        if keep_field:
+            fields.append(np.asarray(arrays["field"], np.float32))
+
+    def sync(keep_unsaved):
+        while len(unsaved) > keep_unsaved:
+            to_host(unsaved.pop(0))
+
     for n in range(nsteps, -1, -1):
         # the forward step n-1 -> n, which this pass undoes, lies in record (n-1) // spr
         if n > 0 and (n - 1) // spr != current:
             current = (n - 1) // spr
-            adv, dif, back, per_flux, nsub, nv, courant = load(current)
+            ready = prepared.pop(current, None) or prepare(current)
+            if current > 0:
+                prepared[current - 1] = prepare(current - 1)
+            adv, dif, back, per_flux, nsub, nv, courant = load(current, ready)
             if m_ref is None:
                 m_ref = jnp.mean(adv.dp * cell_area(adv.xmsf)[..., None])
             entered = True
@@ -600,27 +681,30 @@ def backtrack(
         if (nsteps - n) % every == 0:
             whole = g if cloud is None else cloud.onto_grid(g)
             column, surface, profile, total, ci, cj, ch, heights = summary(whole, dif.dzq)
-            out = released > 0
             saved["step"].append(n)
             saved["hours_back"].append(
                 np.array(
                     [(rec.step - n) * dt / 3600.0 if rec.step >= n else np.nan for rec in receptors]
                 )
             )
-            saved["column"].append(np.asarray(column, np.float32))
-            saved["surface"].append(np.asarray(surface, np.float32))
-            saved["profile"].append(np.asarray(profile, np.float32))
-            saved["inside"].append(np.asarray(total))
             saved["released"].append(released.copy())
-            saved["centre_i"].append(np.where(out, np.asarray(ci), np.nan))
-            saved["centre_j"].append(np.where(out, np.asarray(cj), np.nan))
-            saved["centre_height"].append(np.where(out, np.asarray(ch), np.nan))
-            saved["layer_height"].append(np.asarray(heights[0], np.float32))
-            saved["layer_thickness"].append(np.asarray(heights[1], np.float32))
-            saved["footprint"].append(np.asarray(foot, np.float32))
-            foot = jnp.zeros_like(foot)
+            arrays = {
+                "column": _to_host_later(column),
+                "surface": _to_host_later(surface),
+                "profile": _to_host_later(profile),
+                "inside": total,
+                "centre_i": ci,
+                "centre_j": cj,
+                "centre_height": ch,
+                "layer_height": _to_host_later(heights[0]),
+                "layer_thickness": _to_host_later(heights[1]),
+                "footprint": _to_host_later(foot),
+            }
             if keep_field:
-                fields.append(np.asarray(whole, np.float32))
+                arrays["field"] = _to_host_later(whole)
+            unsaved.append((arrays, released > 0))
+            foot = jnp.zeros_like(foot)
+            sync(lag)
 
         if n > 0:
             if entered and removal is not None:
@@ -631,6 +715,8 @@ def backtrack(
             if cloud is not None:
                 foot = cloud.step(foot, back, adv.dp, dif, per_flux, nsub, dt / nsub, courant)
             g, foot = stepper(nsub, nv)(g, foot, back, dif, adv.dp, per_flux, m_ref, dt / nsub)
+
+    sync(0)
 
     return Backtrack(
         receptors=receptors,

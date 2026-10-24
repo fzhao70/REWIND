@@ -37,7 +37,7 @@ import jax
 import jax.numpy as jnp
 import mint
 import numpy as np
-from city_backtrack import DT, DX, OUT, STEPS_PER_RECORD, TOPK
+from city_backtrack import DT, DX, STEPS_PER_RECORD, TOPK
 
 from rewind import wrf
 
@@ -95,10 +95,15 @@ def forward_day(day, sites, a, grid, emission, city):
             steppers[nsub, nv] = jax.jit(step)
         return steppers[nsub, nv]
 
-    samples = []  # at the step boundaries 1 .. nsteps
+    samples = []  # at the step boundaries 1 .. nsteps, on the device until the end
     dp_before = None
     t0 = time.perf_counter()
-    for r in range(nrec):
+
+    def prepare(r):
+        """Record ``r`` on the device, with the largest winds and the Courant numbers asked of
+        the device but not waited for.
+        """
+        nonlocal dp_before
         rec = records[r]
         adv = f64(rec.advection._replace(wb=jnp.zeros(grid.shape)))
         dif = f64(rec.diffusion)
@@ -110,9 +115,23 @@ def forward_day(day, sites, a, grid, emission, city):
         dp_before = adv.dp
         adv = mint.adjust_winds(adv, grid, dpdt)
         ms = adv.xmsf[..., None]
-        cx = float(jnp.max(jnp.abs(adv.ub[1:]) * ms)) * DT / DX
-        cy = float(jnp.max(jnp.abs(adv.vb[:, 1:]) * ms)) * DT / DX
-        cz = float(jnp.max(jnp.abs(adv.wb) / (adv.dp / adv.psb[..., None]))) * DT
+        biggest = (
+            jnp.max(jnp.abs(adv.ub[1:]) * ms),
+            jnp.max(jnp.abs(adv.vb[:, 1:]) * ms),
+            jnp.max(jnp.abs(adv.wb) / (adv.dp / adv.psb[..., None])),
+        )
+        return adv, dif, biggest
+
+    # The next record is prepared before the steps of this one are given to the device, so
+    # that reading its Courant numbers does not wait for those steps.
+    ready = prepare(0)
+    for r in range(nrec):
+        adv, dif, biggest = ready
+        if r + 1 < nrec:
+            ready = prepare(r + 1)
+        cx = float(biggest[0]) * DT / DX
+        cy = float(biggest[1]) * DT / DX
+        cz = float(biggest[2]) * DT
         nsub = max(1, math.ceil(max(cx, cy) / COURANT_LIMIT))
         nv = max(1, math.ceil(max(1, math.ceil(cz / COURANT_LIMIT)) / nsub))
         for n in range(STEPS_PER_RECORD):
@@ -120,7 +139,8 @@ def forward_day(day, sites, a, grid, emission, city):
             anthro, fire = emission(when.replace(minute=0, second=0))
             flux = jnp.asarray((anthro + fire) * interior)
             q, at_sites = stepper(nsub, nv)(q, adv, dif, DT / nsub, flux)
-            samples.append(np.asarray(at_sites))
+            samples.append(at_sites)
+    samples = [np.asarray(x) for x in samples]
     samples = np.stack(samples)  # (nsteps, nsite, 2); samples[s - 1] is step boundary s
     # the hourly mean ending at hour h + 1 of the day: the 12 step boundaries ending there,
     # as a REWIND receptor with average_steps = 12
@@ -145,13 +165,74 @@ def compare(label, backward, forward):
     )
 
 
+def _plain_log_axes(ax, lo, hi):
+    """Logarithmic axes with ticks as plain numbers (1, 2, 5 per decade)."""
+    from matplotlib.ticker import FuncFormatter, LogLocator, NullLocator
+
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5), numticks=20))
+        axis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        axis.set_minor_locator(NullLocator())
+
+
+def plot_combined(a):
+    """One figure, a panel per ``LABEL=FORWARD_CACHE`` of ``--combine``: the CO emitted during
+    the run, REWIND backward against MINT forward, from each comparison's ``pairs.npz``.
+    """
+    import figstyle as fs
+    from matplotlib.lines import Line2D
+
+    fig = fs.figure(width=fs.FULL, height=105 * fs.MM)
+    grid = fig.add_gridspec(2, len(a.combine), height_ratios=(1.0, 0.2))
+    for k, spec in enumerate(a.combine):
+        ax = fig.add_subplot(grid[0, k])
+        label, folder = spec.split("=", 1)
+        with np.load(os.path.join(folder, "pairs.npz")) as p:
+            names = [str(n) for n in p["names"]]
+            site, x, y = p["site"], p["forward_emitted"], p["backward_emitted"]
+        colours = [back.city_colour(names[i]) for i in site]
+        ax.scatter(x, y, s=2.5, c=colours, alpha=0.5, lw=0, rasterized=True)
+        lo, hi = 0.9 * min(x.min(), y.min()), 1.1 * max(x.max(), y.max())
+        ax.plot([lo, hi], [lo, hi], color="k", lw=0.5)
+        _plain_log_axes(ax, lo, hi)
+        ax.set_aspect("equal")
+        ax.set_xlabel("MINT forward (ppb)")
+        ax.set_ylabel("REWIND backward (ppb)" if k == 0 else "")
+        fs.panel_label(ax, k, label)
+        shown = [n for i, n in enumerate(names) if (site == i).any()]
+        handles = [
+            Line2D([], [], ls="none", marker="o", ms=3, color=back.city_colour(n), label=n)
+            for n in shown
+        ]
+        key = fig.add_subplot(grid[1, k])  # the cities of this panel, below it
+        key.axis("off")
+        key.legend(handles=handles, loc="upper center", ncol=4, columnspacing=0.8,
+                   handletextpad=0.2, borderaxespad=0.0)  # fmt: skip
+    path = fs.save(fig, os.path.join(a.out_dir, a.figure))
+    print(f"wrote {path}")
+
+
 def main():
     ap = back.arguments(__doc__.split("\n")[0])
     ap.add_argument("--forward-cache", required=True, help="folder for one forward file per day")
     ap.add_argument("--figure", default="co_forward_backward.png", help="name of the figure")
+    ap.add_argument(
+        "--combine",
+        nargs="+",
+        metavar="LABEL=FORWARD_CACHE",
+        help="no runs: one figure with a panel per finished comparison (its pairs.npz), e.g. "
+        "'China=runs/co_march_forward' 'United States=runs/co_us_forward'",
+    )
     a = ap.parse_args()
+    if a.combine:
+        plot_combined(a)
+        return
     os.makedirs(a.forward_cache, exist_ok=True)
-    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(a.out_dir, exist_ok=True)
 
     first, last = (dt.date.fromisoformat(d) for d in (a.start, a.end))
     days = [first + dt.timedelta(days=n) for n in range((last - first).days + 1)]
@@ -162,6 +243,7 @@ def main():
 
     if not a.plot_only:
         grid = wrf.WRFRecords(a.wrf_dir, dt.datetime.combine(first, dt.time()), 1).grid(DX)
+        back.keep_records(a)
         emission = back.Emission(a.emission, a.fire, lon, a.anthro_diurnal)
         city = back.city_cells(a.city_nox, first.month, 1.0e10) if a.city_kz > 0 else None
         for day in days[:: a.stride][:: -1 if a.reverse else 1]:
@@ -231,28 +313,44 @@ def main():
         forward_carried=f_carry,
     )
 
-    import matplotlib
+    import figstyle as fs
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullLocator
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5.4), dpi=130)
-    for ax, x, y, title in (
-        (axes[0], f_emit, b_emit, "CO from the inventory\n(emitted during the run)"),
-        (axes[1], f_carry, b_carry, "CO carried in from before the run\n(GEOS-Chem field + boundary)"),
-    ):
-        ax.scatter(x, y, s=6, c=site, cmap="tab20", alpha=0.6, lw=0)
-        lo, hi = min(x.min(), y.min()), max(x.max(), y.max())
-        ax.plot([lo, hi], [lo, hi], color="k", lw=0.8)
-        ax.set_xscale("log")
-        ax.set_yscale("log")
-        ax.set_xlabel("MINT forward (ppb)")
-        ax.set_ylabel("REWIND backward (ppb)")
-        ax.set_title(f"{title}, {len(x)} pairs, r = {np.corrcoef(x, y)[0, 1]:.3f}", fontsize=10)
-    fig.tight_layout()
-    path = os.path.join(OUT, a.figure)
-    fig.savefig(path)
-    plt.close(fig)
+    # the paper figure shows the CO emitted during the run only: the CO carried in is the
+    # bookkeeping of 09 (one boundary value per month), not REWIND's transport (table above)
+    fig = fs.figure(width=fs.SINGLE, height=100 * fs.MM)
+    ax = fig.subplots()
+    x, y = f_emit, b_emit
+    colours = [back.city_colour(names[i]) for i in site]
+    ax.scatter(x, y, s=2.5, c=colours, alpha=0.5, lw=0, rasterized=True)
+    lo, hi = min(x.min(), y.min()), max(x.max(), y.max())
+    ax.plot([lo, hi], [lo, hi], color="k", lw=0.5)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    for axis in (ax.xaxis, ax.yaxis):  # ticks as plain numbers
+        if hi / lo > 10:
+            axis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5), numticks=20))
+        else:  # a narrow range: evenly spaced values
+            raw = (hi - lo) / 5
+            step = next(
+                m * 10 ** math.floor(math.log10(raw))
+                for m in (1, 2, 5, 10)
+                if m * 10 ** math.floor(math.log10(raw)) >= raw
+            )
+            axis.set_major_locator(FixedLocator(np.arange(math.ceil(lo / step) * step, hi, step)))
+        axis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        axis.set_minor_locator(NullLocator())
+    ax.set_xlabel("MINT forward (ppb)")
+    ax.set_ylabel("REWIND backward (ppb)")
+    shown = [n for k, n in enumerate(names) if (site == k).any()]
+    handles = [
+        Line2D([], [], ls="none", marker="o", ms=3, color=back.city_colour(n), label=n)
+        for n in shown
+    ]
+    fig.legend(handles=handles, loc="outside lower center", ncol=3, columnspacing=1.0,
+               handletextpad=0.2)  # fmt: skip
+    path = fs.save(fig, os.path.join(a.out_dir, a.figure))
     print(f"\nwrote {path}")
 
 

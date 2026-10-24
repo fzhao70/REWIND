@@ -117,7 +117,9 @@ def test_batches_give_the_same_result(open_case):
         RECEPTORS, met, grid, emission, dt=DT, steps_per_record=SPR, topk=TOPK, output_every=2,
         batch=1,
     )  # fmt: skip
-    np.testing.assert_allclose(one.footprint, res.footprint, atol=1e-6 * np.abs(res.footprint).max())
+    np.testing.assert_allclose(
+        one.footprint, res.footprint, atol=1e-6 * np.abs(res.footprint).max()
+    )
     np.testing.assert_allclose(one.emitted, res.emitted, rtol=1e-6)
 
 
