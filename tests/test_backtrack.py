@@ -466,3 +466,31 @@ def test_removal_is_not_available_with_particles():
     met, grid = make_met(nrec=2, closed=True)
     with pytest.raises(ValueError, match="removal"):
         run([rewind.Receptor(15, 12)], met, grid, removal=lambda g, record: g, particles=10)
+
+
+def test_fixed_substeps_are_used_and_keep_the_sum(closed):
+    met, grid, res = closed
+    # this met needs one sub-step: fixing it to that gives the same run
+    assert res.substeps.tolist() == [[1, 1]] * 6
+    same = run([rewind.Receptor(15, 12, name="a")], met, grid, nsub=1, nsub_vertical=1)
+    np.testing.assert_array_equal(same.field, res.field)
+    finer = run([rewind.Receptor(15, 12, name="a")], met, grid, nsub=4, nsub_vertical=2)
+    assert finer.substeps.tolist() == [[4, 2]] * 6
+    assert finer.field.min() >= 0.0
+    np.testing.assert_allclose(finer.inside[:, 0], 1.0, atol=1e-12)
+    # only the vertical sweeps fixed: nsub is still chosen
+    vertical = run([rewind.Receptor(15, 12, name="a")], met, grid, nsub_vertical=3)
+    assert vertical.substeps.tolist() == [[1, 3]] * 6
+
+
+def test_fixed_substeps_errors():
+    met, grid = make_met(nrec=2, closed=True, speed=80.0)  # Courant 1.7 at the whole step
+    receptor = [rewind.Receptor(15, 12)]
+    assert run(receptor, met, grid).substeps[:, 0].tolist() == [2, 2]
+    with pytest.raises(ValueError, match=r"Courant number of 1\.7"):
+        run(receptor, met, grid, nsub=1)
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="nsub must be"):
+            run(receptor, met, grid, nsub=bad)
+        with pytest.raises(ValueError, match="nsub_vertical must be"):
+            run(receptor, met, grid, nsub_vertical=bad)

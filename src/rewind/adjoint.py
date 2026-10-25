@@ -27,7 +27,6 @@ for where the air came from.
 
 from __future__ import annotations
 
-import math
 from typing import NamedTuple
 
 import jax
@@ -35,7 +34,7 @@ import jax.numpy as jnp
 import mint
 import numpy as np
 
-from .core import Records, _checked, _courant
+from .core import Records, _checked, _checked_substeps, _courant, _substeps
 
 __all__ = ["Adjoint", "adjoint"]
 
@@ -101,6 +100,8 @@ def adjoint(
     initial=None,
     output_every=None,
     courant_limit=0.9,
+    nsub=None,
+    nsub_vertical=None,
     emission_weights=(1.0,),
     diffusion=True,
     periodic_x=False,
@@ -121,9 +122,10 @@ def adjoint(
         ``emission(s) -> (nx, ny)`` for forward step ``s`` (from boundary ``s`` to ``s + 1``).
         It enters at the end of each step, spread over the lowest layers by
         ``emission_weights``. Nothing is emitted in the outer rings, which MINT holds.
-    dt, steps_per_record, topk, output_every, courant_limit, emission_weights, diffusion,
-    periodic_x : as in :func:`rewind.backtrack`
-        ``courant_limit`` sub-steps the forward winds of each record.
+    dt, steps_per_record, topk, output_every, courant_limit, nsub, nsub_vertical,
+    emission_weights, diffusion, periodic_x : as in :func:`rewind.backtrack`
+        ``courant_limit`` sub-steps the forward winds of each record, unless ``nsub`` or
+        ``nsub_vertical`` fix them.
     initial : ``(nx, ny, nz)``, optional
         Mixing ratio at boundary 0, also held on the boundary for the whole run. Default zero.
     batch : int, optional
@@ -157,6 +159,7 @@ def adjoint(
     if weights.ndim != 1 or not 1 <= weights.size <= nz - topk or abs(weights.sum() - 1) > 1e-9:
         raise ValueError("emission_weights must be 1-D, sum to 1 and fit below the top layers")
     nlev = weights.size
+    nsub, nsub_vertical = _checked_substeps(nsub, nsub_vertical)
     ring = {"periodic_x": True} if periodic_x else {}
 
     q0 = np.zeros((nx, ny, nz)) if initial is None else np.asarray(initial, np.float64)
@@ -217,13 +220,12 @@ def adjoint(
             dpdt = (adv.dp - jnp.asarray(records[r - 1].advection.dp, jnp.float64)) / (spr * dt)
         adv = mint.adjust_winds(adv, grid, dpdt, **ring)
         cx, cy, cz = _courant(adv, dt, grid.dx)
-        nsub = max(1, math.ceil(max(cx, cy) / courant_limit))
-        nv = max(1, math.ceil(max(1, math.ceil(cz / courant_limit)) / nsub))
-        substeps[r] = nsub, nv
+        ns, nv = _substeps(r, cx, cy, cz, courant_limit, nsub, nsub_vertical)
+        substeps[r] = ns, nv
         air = (dif.den * dif.dzq)[:, :, nz - nlev :] * 1.0e-4  # molec cm-2 in the layer
         per_flux = jnp.asarray(weights) * dt / air  # v/v per molec cm-2 s-1 held for a step
         prepared.clear()
-        prepared[r] = adv, dif, nsub, nv, per_flux
+        prepared[r] = adv, dif, ns, nv, per_flux
         return prepared[r]
 
     moves, fwd, adj = {}, {}, {}
@@ -278,10 +280,10 @@ def adjoint(
     forward = np.zeros(nr)
     for r in range(nrec):
         at_record.append(np.asarray(q))
-        adv, dif, nsub, nv, per_flux = load(r)
+        adv, dif, ns, nv, per_flux = load(r)
         for n in range(spr):
             s = r * spr + n
-            q = forward_step(nsub, nv)(q, adv, dif, per_flux, flux_of(s))
+            q = forward_step(ns, nv)(q, adv, dif, per_flux, flux_of(s))
             for t in seeds.get(s + 1, ()):
                 rec = receptors[t]
                 bi, bj = boxes(rec)
@@ -313,21 +315,19 @@ def adjoint(
                 break
             s = n - 1  # the forward step s -> s + 1, undone now
             r = s // spr
-            adv, dif, nsub, nv, per_flux = load(r)
+            adv, dif, ns, nv, per_flux = load(r)
             if s % spr == spr - 1 or n == nsteps:
                 # the field before every step of the record, from the record start
                 before = [jnp.asarray(at_record[r])]
                 for m_ in range(spr - 1):
                     before.append(
-                        forward_step(nsub, nv)(
-                            before[-1], adv, dif, per_flux, flux_of(r * spr + m_)
-                        )
+                        forward_step(ns, nv)(before[-1], adv, dif, per_flux, flux_of(r * spr + m_))
                     )
             # an emission enters at the end of a forward step: it sees lam as it stands
             sens = np.asarray(jnp.sum(lam[:, :, :, nz - nlev :, 0] * per_flux[None], axis=3))
             foot += sens
             emitted[group] += np.einsum("gxy,xy->g", sens, np.asarray(flux_of(s)))
-            lam = adjoint_step(nsub, nv)(before[s % spr], lam, adv, dif)
+            lam = adjoint_step(ns, nv)(before[s % spr], lam, adv, dif)
             if log is not None and s % spr == 0 and r % 24 == 0:
                 log(f"receptors {group[0]}..{group[-1]}: adjoint at record {r}")
         start[..., group] = np.moveaxis(np.asarray(lam[..., 0]), 0, -1).astype(np.float32)

@@ -20,6 +20,9 @@ sub-step starts from that record's `dp`, and the pressure tendency is the change
 record before. The reversed winds of each record are made mass-consistent with
 `mint.adjust_winds` and the reversed tendency. Each record is sub-stepped to keep the Courant
 number below `courant_limit` (0.9), the vertical sweep on its own where only it needs it.
+`nsub` and `nsub_vertical` fix these counts for every record instead; a fixed count that leaves
+any sweep above a Courant number of 1 stops the run with an error. `result.substeps` has what
+each record used.
 
 ## Hybrid start: particles first, the grid after (experimental)
 

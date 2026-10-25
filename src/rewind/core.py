@@ -341,6 +341,39 @@ def _courant(adv, dt, dx):
     return float(cx), float(cy), float(cz)
 
 
+def _checked_substeps(nsub, nsub_vertical):
+    """``nsub`` and ``nsub_vertical`` of :func:`backtrack`: None or an int of at least 1."""
+    for name, n in (("nsub", nsub), ("nsub_vertical", nsub_vertical)):
+        if n is not None and (isinstance(n, bool) or int(n) != n or n < 1):
+            raise ValueError(f"{name} must be None or an integer of at least 1, got {n!r}")
+    return (
+        None if nsub is None else int(nsub),
+        None if nsub_vertical is None else int(nsub_vertical),
+    )
+
+
+def _substeps(r, cx, cy, cz, courant_limit, nsub=None, nsub_vertical=None):
+    """Sub-steps of record ``r`` from its Courant numbers at the whole step: ``nsub`` of the
+    step, and ``nv`` vertical sweeps within each. Each is chosen from ``courant_limit`` unless
+    it is fixed. A fixed choice that leaves a sweep above a Courant number of 1, beyond which
+    Walcek's scheme does not hold, is an error.
+    """
+    ns = max(1, math.ceil(max(cx, cy) / courant_limit)) if nsub is None else nsub
+    if nsub_vertical is None:
+        nv = max(1, math.ceil(max(1, math.ceil(cz / courant_limit)) / ns))
+    else:
+        nv = nsub_vertical
+    if nsub is not None or nsub_vertical is not None:
+        ch, cv = max(cx, cy) / ns, cz / (ns * nv)
+        if ch > 1.0 or cv > 1.0:
+            raise ValueError(
+                f"record {r}: the fixed sub-steps {ns} x {nv} vertical leave a Courant number of "
+                f"{ch:.2f} horizontal and {cv:.2f} vertical; above 1 Walcek's scheme does not "
+                f"hold. Raise nsub or nsub_vertical (or leave them None to choose them)"
+            )
+    return ns, nv
+
+
 _KERNELS = {}  # compiled functions of backtrack, shared by its calls with the same setup
 
 
@@ -465,6 +498,8 @@ def backtrack(
     topk,
     output_every=None,
     courant_limit=0.9,
+    nsub=None,
+    nsub_vertical=None,
     emission_weights=(1.0,),
     diffusion=True,
     keep_field=False,
@@ -498,6 +533,15 @@ def backtrack(
     courant_limit : float
         Each record is sub-stepped so that no sweep sees a larger Courant number: the whole
         step for the horizontal sweeps and, within it, the vertical sweep alone.
+    nsub : int, optional
+        Fix the sub-steps of every record instead: each step of ``dt`` is run as ``nsub``
+        steps of ``dt / nsub`` (horizontal sweeps, vertical sweeps and diffusion). Default
+        None: chosen per record from ``courant_limit``. A record whose winds would then give a
+        sweep a Courant number above 1 stops the run with an error.
+    nsub_vertical : int, optional
+        Fix the vertical sweeps within each sub-step, as ``nsub_vertical`` in
+        :func:`mint.mint`. Default None: chosen per record from ``courant_limit`` (given
+        ``nsub``). What each record used is in :attr:`Backtrack.substeps`.
     emission_weights : sequence of float
         How a surface emission is spread over the lowest layers, top-down, the last entry the
         surface layer. Default ``(1.0,)``: all of it into the surface layer. It only enters
@@ -557,6 +601,7 @@ def backtrack(
     if weights.ndim != 1 or not 1 <= weights.size <= nz - topk or abs(weights.sum() - 1) > 1e-9:
         raise ValueError("emission_weights must be 1-D, sum to 1 and fit below the top layers")
     nlev = weights.size
+    nsub, nsub_vertical = _checked_substeps(nsub, nsub_vertical)
     if int(particles) < 0:
         raise ValueError(f"particles must not be negative, got {particles}")
     cloud = None
@@ -621,20 +666,19 @@ def backtrack(
     def load(r, ready):
         adv, dif, dpdt, back, courant_device = ready
         cx, cy, cz = (float(c) for c in courant_device)
-        nsub = max(1, math.ceil(max(cx, cy) / courant_limit))
-        nv = max(1, math.ceil(max(1, math.ceil(cz / courant_limit)) / nsub))
-        if nsub > 1:
-            back = reverse(adv, dpdt, dt / nsub)
-        substeps[r] = nsub, nv
+        ns, nv = _substeps(r, cx, cy, cz, courant_limit, nsub, nsub_vertical)
+        if ns > 1:
+            back = reverse(adv, dpdt, dt / ns)
+        substeps[r] = ns, nv
         # v/v added to each emission layer by 1 molec cm-2 s-1 held for one step
         air = (dif.den * dif.dzq)[:, :, nz - nlev :] * 1.0e-4  # molec cm-2 in the layer
         per_flux = jnp.asarray(weights) * dt / air
         if log is not None:
             log(
                 f"record {r:4d}  Courant x/y/z {cx:.2f}/{cy:.2f}/{cz:.2f}  "
-                f"sub-steps {nsub} x {nv} vertical"
+                f"sub-steps {ns} x {nv} vertical"
             )
-        return adv, dif, back, per_flux, nsub, nv, max(cx, cy, cz)
+        return adv, dif, back, per_flux, ns, nv, max(cx, cy, cz)
 
     def to_host(entry):
         """Numpy arrays of one saved time (waits for that time only)."""
@@ -659,7 +703,7 @@ def backtrack(
             ready = prepared.pop(current, None) or prepare(current)
             if current > 0:
                 prepared[current - 1] = prepare(current - 1)
-            adv, dif, back, per_flux, nsub, nv, courant = load(current, ready)
+            adv, dif, back, per_flux, ns, nv, courant = load(current, ready)
             if m_ref is None:
                 m_ref = jnp.mean(adv.dp * cell_area(adv.xmsf)[..., None])
             entered = True
@@ -713,8 +757,8 @@ def backtrack(
                 g = jnp.asarray(removal(g, current), jnp.float64)
             entered = False
             if cloud is not None:
-                foot = cloud.step(foot, back, adv.dp, dif, per_flux, nsub, dt / nsub, courant)
-            g, foot = stepper(nsub, nv)(g, foot, back, dif, adv.dp, per_flux, m_ref, dt / nsub)
+                foot = cloud.step(foot, back, adv.dp, dif, per_flux, ns, dt / ns, courant)
+            g, foot = stepper(ns, nv)(g, foot, back, dif, adv.dp, per_flux, m_ref, dt / ns)
 
     sync(0)
 

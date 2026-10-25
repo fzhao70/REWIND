@@ -140,3 +140,20 @@ def test_argument_errors(open_case):
         rewind.adjoint(RECEPTORS, met, grid, emission, batch=0, **kw)
     with pytest.raises(ValueError, match="initial"):
         rewind.adjoint(RECEPTORS, met, grid, emission, initial=np.zeros(3), **kw)
+
+
+def test_fixed_substeps(open_case):
+    met, grid, emission, res = open_case
+    fixed = rewind.adjoint(
+        RECEPTORS,
+        met,
+        grid,
+        emission,
+        dt=DT,
+        steps_per_record=SPR,
+        topk=TOPK,
+        output_every=2,
+        nsub=3,
+    )
+    assert np.all(fixed.substeps[:, 0] == 3)
+    np.testing.assert_allclose(fixed.emitted, fixed.forward, rtol=1e-6)
